@@ -111,7 +111,7 @@ impl Taiko {
     ) -> Result<Vec<alloy::rpc::types::Block>, Error> {
         let start_time = std::time::Instant::now();
         let end_block = self.get_latest_l2_block_id().await?;
-        let mut blocks = Vec::with_capacity(usize::try_from(end_block - start_block + 1)?);
+        let mut blocks = Vec::with_capacity(block_count(start_block, end_block)?);
         for block_number in start_block..=end_block {
             let block = self.get_l2_block_by_number(block_number, full_txs).await?;
             blocks.push(block);
@@ -324,5 +324,31 @@ impl Bridgeable for Taiko {
         self.l2_execution_layer
             .transfer_eth_from_l2_to_l1(amount, dest_chain_id, address, bridge_relayer_fee)
             .await
+    }
+}
+
+/// Number of blocks in `start_block..=end_block`, zero when `start_block` is past `end_block`.
+fn block_count(start_block: u64, end_block: u64) -> Result<usize, Error> {
+    match end_block.checked_sub(start_block) {
+        Some(span) => Ok(usize::try_from(span)?.saturating_add(1)),
+        None => Ok(0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::block_count;
+
+    #[test]
+    fn block_count_includes_both_ends() {
+        assert_eq!(block_count(5, 9).unwrap(), 5);
+        assert_eq!(block_count(9, 9).unwrap(), 1);
+    }
+
+    #[test]
+    fn block_count_is_zero_when_start_is_past_end() {
+        // A reanchor from the latest block has nothing after it to fetch.
+        assert_eq!(block_count(10, 9).unwrap(), 0);
+        assert_eq!(block_count(12, 9).unwrap(), 0);
     }
 }

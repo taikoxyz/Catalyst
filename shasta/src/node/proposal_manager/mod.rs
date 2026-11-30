@@ -794,9 +794,11 @@ impl ProposalManager {
                 parent_block_id,
             ))
             .await?;
-        let max_blocks_to_reanchor =
-            (self.max_blocks_to_reanchor).min(info.slot_timestamp() - info.parent_timestamp());
-        let first_block_timestamp = info.slot_timestamp() - max_blocks_to_reanchor + 1;
+        let (max_blocks_to_reanchor, first_block_timestamp) = reanchor_window(
+            info.slot_timestamp(),
+            info.parent_timestamp(),
+            self.max_blocks_to_reanchor,
+        )?;
         let l2_slot_info = L2SlotInfoV2::new_from_other(info, first_block_timestamp);
         Ok((l2_slot_info, max_blocks_to_reanchor))
     }
@@ -830,5 +832,44 @@ impl ProposalManager {
                 )
             })?;
         Ok(txs.to_vec())
+    }
+}
+
+/// Returns how many blocks a reanchor can rebuild and the timestamp of the first one. Each
+/// rebuilt block needs its own timestamp in `(parent_timestamp, slot_timestamp]`, so a slot
+/// that is not after the parent block, which means the local clock lags, is an error rather
+/// than a reanchor that silently rebuilds nothing.
+fn reanchor_window(
+    slot_timestamp: u64,
+    parent_timestamp: u64,
+    max_blocks: u64,
+) -> Result<(u64, u64), Error> {
+    let available = slot_timestamp
+        .checked_sub(parent_timestamp)
+        .filter(|available| *available > 0)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Cannot reanchor: L2 slot timestamp {slot_timestamp} is not after parent block timestamp {parent_timestamp}"
+            )
+        })?;
+    let max_blocks = max_blocks.min(available);
+    Ok((max_blocks, slot_timestamp - max_blocks + 1))
+}
+
+#[cfg(test)]
+mod reanchor_window_tests {
+    use super::reanchor_window;
+
+    #[test]
+    fn fits_one_timestamp_per_block_after_the_parent() {
+        assert_eq!(reanchor_window(100, 90, 5).unwrap(), (5, 96));
+        assert_eq!(reanchor_window(100, 97, 5).unwrap(), (3, 98));
+    }
+
+    #[test]
+    fn requires_the_slot_to_be_after_the_parent_block() {
+        // The parent is an L1-proposed block, so this only happens when the local clock lags.
+        assert!(reanchor_window(100, 100, 5).is_err());
+        assert!(reanchor_window(100, 101, 5).is_err());
     }
 }
