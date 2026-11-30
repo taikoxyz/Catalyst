@@ -10326,6 +10326,7 @@ dependencies = [
  "axum",
  "bindings",
  "common",
+ "flate2",
  "hex",
  "mockito",
  "pacaya",

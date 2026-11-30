@@ -1,12 +1,30 @@
 use crate::l1::{ethereum_l1::EthereumL1, traits::ELTrait};
 use crate::shared::l2_tx_lists::uncompress_and_decode;
 use alloy::{
-    consensus::EnvKzgSettings, eips::eip4844::BlobTransactionSidecar, primitives::B256,
+    consensus::EnvKzgSettings,
+    eips::eip4844::{Blob, BlobTransactionSidecar},
+    primitives::B256,
     rpc::types::Transaction,
 };
-use anyhow::{Error, anyhow};
+use anyhow::Error;
 use std::{sync::Arc, time::Duration};
 use taiko_protocol::shasta::BlobCoder;
+
+/// A fetched blob whose contents are not valid `BlobCoder` encoding.
+///
+/// The failure lies in the data itself, so fetching the blob again returns the same result.
+#[derive(Debug)]
+pub struct InvalidBlobEncoding {
+    pub blob_hash: B256,
+}
+
+impl std::fmt::Display for InvalidBlobEncoding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Failed to decode blob with hash {}", self.blob_hash)
+    }
+}
+
+impl std::error::Error for InvalidBlobEncoding {}
 
 pub async fn extract_transactions_from_blob<T: ELTrait>(
     ethereum_l1: Arc<EthereumL1<T>>,
@@ -117,9 +135,7 @@ async fn get_data_from_consensus_layer<T: ELTrait>(
                 slot
             )
         })?;
-        let data = BlobCoder::decode_blob(blob)
-            .ok_or_else(|| anyhow!("Failed to decode blob with hash {}", hash))?;
-        result.extend(data);
+        result.extend(decode_blob_data(hash, blob)?);
     }
 
     Ok(result)
@@ -139,21 +155,50 @@ async fn get_data_from_block_indexer<T: ELTrait>(
 
     for hash in blob_hash {
         let blob = blob_indexer.get_blob(hash).await?;
-        let data = BlobCoder::decode_blob(&blob)
-            .ok_or_else(|| anyhow!("Failed to decode blob with hash {}", hash))?;
-        result.extend(data);
+        result.extend(decode_blob_data(hash, &blob)?);
     }
 
     Ok(result)
 }
 
+fn decode_blob_data(blob_hash: B256, blob: &Blob) -> Result<Vec<u8>, Error> {
+    BlobCoder::decode_blob(blob).ok_or_else(|| InvalidBlobEncoding { blob_hash }.into())
+}
+
 #[cfg(test)]
 mod tests {
+    use super::{InvalidBlobEncoding, decode_blob_data};
     use crate::shared::l2_tx_lists::{
         decompose_pending_lists_json_from_geth, encode_and_compress, uncompress_and_decode,
     };
-    use alloy::consensus::SidecarBuilder;
+    use alloy::{consensus::SidecarBuilder, eips::eip4844::Blob, primitives::B256};
     use taiko_protocol::shasta::BlobCoder;
+
+    #[test]
+    fn decode_blob_data_returns_the_encoded_bytes() {
+        let data = b"forced inclusion manifest".to_vec();
+        let sidecar = SidecarBuilder::<BlobCoder>::from_slice(&data)
+            .build_7594()
+            .unwrap();
+
+        let decoded = decode_blob_data(B256::ZERO, &sidecar.blobs[0]).unwrap();
+
+        assert_eq!(decoded, data);
+    }
+
+    #[test]
+    fn decode_blob_data_reports_invalid_encoding_for_an_unsupported_encoding_version() {
+        let mut blob = Blob::default();
+        blob[1] = 1;
+        let blob_hash = B256::repeat_byte(0x11);
+
+        let err = decode_blob_data(blob_hash, &blob).unwrap_err();
+
+        let invalid = err
+            .downcast_ref::<InvalidBlobEncoding>()
+            .expect("decode failure is reported as InvalidBlobEncoding");
+        assert_eq!(invalid.blob_hash, blob_hash);
+    }
 
     #[test]
     fn test_encode_and_decode_txs() {

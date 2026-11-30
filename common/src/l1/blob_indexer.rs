@@ -1,6 +1,9 @@
 use std::{error::Error as std_error, time::Duration};
 
-use alloy::{consensus::Blob, primitives::B256};
+use alloy::{
+    consensus::{Blob, BlobTransactionSidecar, EnvKzgSettings},
+    primitives::B256,
+};
 use anyhow::Error;
 use reqwest;
 
@@ -18,10 +21,31 @@ impl BlobIndexer {
         })
     }
 
+    /// Returns the blob whose versioned hash is `hash`.
+    ///
+    /// The indexer's response is not verified by the consensus layer, so the blob's versioned
+    /// hash is recomputed and a blob that does not match is returned as an error, like
+    /// taiko-client does for its blob server.
     pub async fn get_blob(&self, hash: B256) -> Result<Blob, Error> {
         let response = self.get(&format!("v1/blobs/{hash}")).await?;
 
-        self.parse_blob_from_response(response)
+        let blob = self.parse_blob_from_response(response)?;
+        // The sidecar keeps the 128 KiB blob on the heap while the commitment is computed.
+        let mut sidecar = BlobTransactionSidecar::try_from_blobs_with_settings(
+            vec![blob],
+            EnvKzgSettings::Default.get(),
+        )
+        .map_err(|e| anyhow::anyhow!("Failed to compute KZG commitment of blob {hash}: {e}"))?;
+        let versioned_hash = sidecar.versioned_hash_for_blob(0);
+        if versioned_hash != Some(hash) {
+            return Err(anyhow::anyhow!(
+                "Blob Indexer returned a blob with versioned hash {versioned_hash:?}, expected {hash}"
+            ));
+        }
+        sidecar
+            .blobs
+            .pop()
+            .ok_or_else(|| anyhow::anyhow!("Blob sidecar for {hash} is empty"))
     }
 
     fn parse_blob_from_response(&self, response: serde_json::Value) -> Result<Blob, Error> {
@@ -100,6 +124,39 @@ pub mod tests {
         assert_eq!(
             versioned_hash, hash,
             "The versioned hash derived from the blob does not match the expected hash"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_blob_rejects_a_blob_that_does_not_match_the_requested_hash() {
+        let hash = B256::from(
+            <[u8; 32]>::from_hex(
+                "018263025dafb83e4d0ae0ae8ce123ac4d32ca515901e74cc3c6dd9abb676aa6",
+            )
+            .unwrap(),
+        );
+        let mut response: serde_json::Value =
+            serde_json::from_str(include_str!("test_data/blob_indexer_response.json")).unwrap();
+        let mut data =
+            hex::decode(response["data"].as_str().unwrap().trim_start_matches("0x")).unwrap();
+        // Still a canonical field element, so only the commitment tells the blobs apart.
+        data[31] ^= 0x01;
+        response["data"] = serde_json::Value::String(format!("0x{}", hex::encode(data)));
+
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", format!("/v1/blobs/{hash}").as_str())
+            .with_body(response.to_string())
+            .create();
+        let indexer = BlobIndexer::new(server.url().as_str(), Duration::from_secs(1)).unwrap();
+
+        let err = indexer.get_blob(hash).await.unwrap_err();
+
+        assert!(err.to_string().contains("versioned hash"), "{err}");
+        // A wrong blob is a fetch failure to retry, not malformed on-chain data.
+        assert!(
+            err.downcast_ref::<crate::blob::blob_parser::InvalidBlobEncoding>()
+                .is_none()
         );
     }
 
