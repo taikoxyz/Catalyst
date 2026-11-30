@@ -311,9 +311,19 @@ impl TransactionMonitorThread {
                 }
             };
 
-            if sending_attempt > 0 && self.verify_tx_included(sending_attempt).await {
-                self.notify_result(true);
-                return;
+            if sending_attempt > 0 {
+                match self.sent_transactions_status(sending_attempt).await {
+                    TxStatus::Confirmed => {
+                        self.notify_result(true);
+                        return;
+                    }
+                    TxStatus::Failed(err) => {
+                        self.send_failure_signal(&err).await;
+                        self.notify_result(false);
+                        return;
+                    }
+                    TxStatus::Pending => {}
+                }
             }
 
             let pending_tx =
@@ -396,12 +406,20 @@ impl TransactionMonitorThread {
                     result = Some(confirmed);
                     break;
                 }
-                if self
-                    .verify_tx_included(wait_attempt + self.config.max_attempts_to_send_tx)
+                match self
+                    .sent_transactions_status(wait_attempt + self.config.max_attempts_to_send_tx)
                     .await
                 {
-                    result = Some(true);
-                    break;
+                    TxStatus::Confirmed => {
+                        result = Some(true);
+                        break;
+                    }
+                    TxStatus::Failed(err) => {
+                        self.send_failure_signal(&err).await;
+                        result = Some(false);
+                        break;
+                    }
+                    TxStatus::Pending => {}
                 }
                 warn!("🟣 Transaction watcher timed out without a result. Waiting...");
                 wait_attempt += 1;
@@ -440,12 +458,7 @@ impl TransactionMonitorThread {
             match tx_status {
                 TxStatus::Confirmed => return Some(true),
                 TxStatus::Failed(err_str) => {
-                    if let Some(error) = tools::convert_error_payload(&err_str) {
-                        self.send_error_signal(error).await;
-                        return Some(false);
-                    }
-                    self.send_error_signal(TransactionError::TransactionReverted)
-                        .await;
+                    self.send_failure_signal(&err_str).await;
                     return Some(false);
                 }
                 TxStatus::Pending => {} // Continue with retry attempts
@@ -523,9 +536,14 @@ impl TransactionMonitorThread {
     async fn handle_rpc_error(&self, e: RpcError<TransportErrorKind>, sending_attempt: u64) {
         if let RpcError::ErrorResp(err) = &e {
             if err.message.contains("nonce too low") {
-                if !self.verify_tx_included(sending_attempt).await {
-                    self.send_error_signal(TransactionError::TransactionReverted)
-                        .await;
+                // Another attempt with this nonce was included; report how it ended.
+                match self.sent_transactions_status(sending_attempt).await {
+                    TxStatus::Confirmed => {}
+                    TxStatus::Failed(err) => self.send_failure_signal(&err).await,
+                    TxStatus::Pending => {
+                        self.send_error_signal(TransactionError::TransactionReverted)
+                            .await
+                    }
                 }
                 return;
             } else if let Some(error) = tools::convert_error_payload(&err.message) {
@@ -547,19 +565,22 @@ impl TransactionMonitorThread {
         }
     }
 
-    async fn verify_tx_included(&self, sending_attempt: u64) -> bool {
+    /// Reports a failed transaction on the error channel, as a specific error when its
+    /// message matches one.
+    async fn send_failure_signal(&self, err_str: &str) {
+        let error =
+            tools::convert_error_payload(err_str).unwrap_or(TransactionError::TransactionReverted);
+        self.send_error_signal(error).await;
+    }
+
+    /// Returns how the sent attempts ended, from the receipt of whichever one was included.
+    /// The attempts share a nonce, so at most one of them can be included.
+    async fn sent_transactions_status(&self, sending_attempt: u64) -> TxStatus {
         for tx_hash in self.sent_tx_hashes.iter() {
-            let tx = self.provider.get_transaction_by_hash(*tx_hash).await;
-            if let Ok(Some(tx)) = tx
-                && let Some(block_number) = tx.block_number
-            {
-                info!(
-                    "✅ Transaction {} confirmed in block {} by checking its hash",
-                    tx_hash, block_number
-                );
-                self.metrics.observe_batch_propose_tries(sending_attempt);
-                self.metrics.inc_batch_confirmed();
-                return true;
+            if let Ok(Some(receipt)) = self.provider.get_transaction_receipt(*tx_hash).await {
+                return self
+                    .status_from_receipt(*tx_hash, &receipt, sending_attempt)
+                    .await;
             }
         }
 
@@ -568,7 +589,44 @@ impl TransactionMonitorThread {
             self.sent_tx_hashes
         );
         warn!("{}", warning);
-        false
+        TxStatus::Pending
+    }
+
+    async fn status_from_receipt(
+        &self,
+        tx_hash: B256,
+        receipt: &impl ReceiptResponse,
+        sending_attempt: u64,
+    ) -> TxStatus {
+        if receipt.status() {
+            let block_number = if let Some(block_number) = receipt.block_number() {
+                block_number
+            } else {
+                warn!("Block number not found for transaction {}", tx_hash);
+                0
+            };
+
+            info!(
+                "✅ Transaction {} confirmed in block {}",
+                tx_hash, block_number
+            );
+            self.metrics.observe_batch_propose_tries(sending_attempt);
+            self.metrics.inc_batch_confirmed();
+            TxStatus::Confirmed
+        } else if let Some(block_number) = receipt.block_number() {
+            let revert_reason = crate::shared::alloy_tools::check_for_revert_reason(
+                &self.provider,
+                tx_hash,
+                block_number,
+            )
+            .await;
+            error!("Transaction {} reverted: {}", tx_hash, revert_reason);
+            TxStatus::Failed(revert_reason)
+        } else {
+            let error_msg = format!("Transaction {tx_hash} failed, but block number not found");
+            error!("{}", error_msg);
+            TxStatus::Failed(error_msg)
+        }
     }
 
     async fn wait_for_tx_receipt<N: Network>(
@@ -584,36 +642,8 @@ impl TransactionMonitorThread {
 
         match receipt {
             Ok(receipt) => {
-                if receipt.status() {
-                    let block_number = if let Some(block_number) = receipt.block_number() {
-                        block_number
-                    } else {
-                        warn!("Block number not found for transaction {}", tx_hash);
-                        0
-                    };
-
-                    info!(
-                        "✅ Transaction {} confirmed in block {}",
-                        tx_hash, block_number
-                    );
-                    self.metrics.observe_batch_propose_tries(sending_attempt);
-                    self.metrics.inc_batch_confirmed();
-                    TxStatus::Confirmed
-                } else if let Some(block_number) = receipt.block_number() {
-                    let revert_reason = crate::shared::alloy_tools::check_for_revert_reason(
-                        &self.provider,
-                        tx_hash,
-                        block_number,
-                    )
-                    .await;
-                    error!("Transaction {} reverted: {}", tx_hash, revert_reason);
-                    TxStatus::Failed(revert_reason)
-                } else {
-                    let error_msg =
-                        format!("Transaction {tx_hash} failed, but block number not found");
-                    error!("{}", error_msg);
-                    TxStatus::Failed(error_msg)
-                }
+                self.status_from_receipt(tx_hash, &receipt, sending_attempt)
+                    .await
             }
             Err(e) => match e {
                 PendingTransactionError::TxWatcher(WatchTxError::Timeout) => {
@@ -621,9 +651,10 @@ impl TransactionMonitorThread {
                     TxStatus::Pending
                 }
                 _ => {
-                    if self.verify_tx_included(sending_attempt).await {
+                    let status = self.sent_transactions_status(sending_attempt).await;
+                    if status != TxStatus::Pending {
                         debug!("Transaction included even though got response from the RPC: {e}");
-                        return TxStatus::Confirmed;
+                        return status;
                     }
                     error!("Error checking transaction {}: {:?}", tx_hash, e);
                     TxStatus::Pending
@@ -654,5 +685,173 @@ impl TransactionMonitorThread {
             tx.gas,
             tx.nonce,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::l2_tx_lists::decompose_pending_lists_json_from_geth;
+    use alloy::primitives::Address;
+    use alloy::providers::ProviderBuilder;
+    use alloy::rpc::types::Transaction;
+    use alloy_json_rpc::ErrorPayload;
+    use serde_json::{Value, json};
+    use tokio::sync::{mpsc, oneshot};
+
+    /// A signed EIP-1559 transaction in the format of geth's tx pool API.
+    const PENDING_TX_LISTS_JSON: &str = r#"[{"BytesLength":220,"EstimatedGasUsed":0,"TxList":[{"accessList":[],"chainId":"0x28c59","gas":"0x33450","gasPrice":null,"hash":"0xf629a812d6aa6e9980dc4345f9cb922d3ebab9fb4cd37d2f5e5f39084c0edf3f","input":"0x","maxFeePerGas":"0x6fc23ac00","maxPriorityFeePerGas":"0x77359400","nonce":"0x2","r":"0xad528609b97f7ba8b8775aaf97d2229907ad2eac1b95f76fb567a3ae3bde46b9","s":"0x56e6fbe4b033c9c5d2098d21dfb0115a7ce7d5be760f947da30fee18c255546d","to":"0x5291a539174785fadc93effe9c9ceb7a54719ae4","type":"0x2","v":"0x1","value":"0x1550f7dca70000","yParity":"0x1"},{"accessList":[],"chainId":"0x28c59","gas":"0x33450","gasPrice":null,"hash":"0xca77045ed7340eaa0cc465f100c0470e162af9106acf56285729529ddee0e743","input":"0x","maxFeePerGas":"0x6fc23ac00","maxPriorityFeePerGas":"0x77359400","nonce":"0x3","r":"0xc79c04f7aa8d01eaa607ed9b69446fa8b3c3b9c0774d87ce7ed331df34bf8cc7","s":"0x19ba8dc8d6c6c3c3f69e54ea6fa61ec898deb1ec2ad412353756ea300aa1bc5a","to":"0x5291a539174785fadc93effe9c9ceb7a54719ae4","type":"0x2","v":"0x1","value":"0x1550f7dca70000","yParity":"0x1"}]}]"#;
+
+    /// The sent transaction, as the node reports it once mined in block 0x10.
+    fn mined_transaction() -> Transaction {
+        let value = serde_json::from_str(PENDING_TX_LISTS_JSON).unwrap();
+        let mut tx =
+            decompose_pending_lists_json_from_geth(value).unwrap()[0].get_tx_list()[0].clone();
+        tx.block_hash = Some(B256::repeat_byte(0x11));
+        tx.block_number = Some(0x10);
+        tx.transaction_index = Some(0);
+        tx.effective_gas_price = Some(1);
+        tx
+    }
+
+    fn receipt(tx: &Transaction, status: &str) -> Value {
+        json!({
+            "transactionHash": tx.inner.tx_hash(),
+            "transactionIndex": "0x0",
+            "blockHash": tx.block_hash,
+            "blockNumber": "0x10",
+            "from": tx.inner.signer(),
+            "to": "0x5291a539174785fadc93effe9c9ceb7a54719ae4",
+            "cumulativeGasUsed": "0x5208",
+            "gasUsed": "0x5208",
+            "effectiveGasPrice": "0x1",
+            "contractAddress": null,
+            "logs": [],
+            "logsBloom": format!("0x{}", "00".repeat(256)),
+            "type": "0x2",
+            "status": status,
+        })
+    }
+
+    /// A JSON-RPC node that knows one transaction, mined in block 0x10. `receipt_status` is the
+    /// receipt's status, or `None` when the node has no receipt for it yet.
+    async fn fake_node(receipt_status: Option<&'static str>) -> mockito::ServerGuard {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("POST", "/")
+            .with_body_from_request(move |request| {
+                let request: Value = serde_json::from_slice(request.body().unwrap()).unwrap();
+                let tx = mined_transaction();
+                let response = match request["method"].as_str().unwrap() {
+                    "eth_getTransactionByHash" => json!({ "result": tx }),
+                    "eth_getTransactionReceipt" => {
+                        json!({ "result": receipt_status.map(|status| receipt(&tx, status)) })
+                    }
+                    "eth_call" => json!({
+                        "error": { "code": 3, "message": "execution reverted", "data": "0x" }
+                    }),
+                    method => json!({
+                        "error": { "code": -32601, "message": format!("method {method} not found") }
+                    }),
+                };
+                let mut response = response;
+                response["jsonrpc"] = json!("2.0");
+                response["id"] = request["id"].clone();
+                response.to_string().into_bytes()
+            })
+            .create_async()
+            .await;
+        server
+    }
+
+    /// A monitor that has sent the fake node's transaction once, and the receiver of its error
+    /// channel.
+    async fn monitor_after_one_attempt(
+        receipt_status: Option<&'static str>,
+    ) -> (
+        TransactionMonitorThread,
+        mpsc::Receiver<TransactionError>,
+        mockito::ServerGuard,
+    ) {
+        let server = fake_node(receipt_status).await;
+        let provider = ProviderBuilder::new()
+            .disable_recommended_fillers()
+            .connect_http(server.url().parse().unwrap())
+            .erased();
+        let config = TransactionMonitorConfig {
+            min_priority_fee_per_gas_wei: 0,
+            tx_fees_increase_percentage: 0,
+            max_attempts_to_send_tx: 4,
+            max_attempts_to_wait_tx: 5,
+            delay_between_tx_attempts: Duration::from_secs(1),
+            execution_rpc_urls: vec![],
+            signer: Arc::new(Signer::PrivateKey(String::new(), Address::ZERO)),
+        };
+        let (error_sender, error_receiver) = mpsc::channel(4);
+        let (tx_hash_notifier, _) = oneshot::channel();
+        let (tx_result_notifier, _) = oneshot::channel();
+        let mut monitor = TransactionMonitorThread::new(
+            provider,
+            config,
+            0,
+            error_sender,
+            Arc::new(Metrics::new()),
+            1,
+            tx_hash_notifier,
+            tx_result_notifier,
+        );
+        monitor
+            .sent_tx_hashes
+            .push(*mined_transaction().inner.tx_hash());
+        (monitor, error_receiver, server)
+    }
+
+    fn nonce_too_low() -> RpcError<TransportErrorKind> {
+        RpcError::ErrorResp(ErrorPayload {
+            code: -32000,
+            message: "nonce too low".into(),
+            data: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn nonce_too_low_after_a_reverted_attempt_reports_the_revert() {
+        let (monitor, mut errors, _node) = monitor_after_one_attempt(Some("0x0")).await;
+
+        monitor.handle_rpc_error(nonce_too_low(), 1).await;
+
+        assert!(
+            matches!(errors.try_recv(), Ok(TransactionError::TransactionReverted)),
+            "a mined but reverted attempt must be reported as reverted"
+        );
+    }
+
+    #[tokio::test]
+    async fn sent_transactions_status_follows_the_included_attempts_receipt() {
+        for (receipt_status, expected) in [
+            (Some("0x1"), "confirmed"),
+            (Some("0x0"), "failed"),
+            (None, "pending"),
+        ] {
+            let (monitor, _errors, _node) = monitor_after_one_attempt(receipt_status).await;
+
+            let status = monitor.sent_transactions_status(1).await;
+
+            let got = match status {
+                TxStatus::Confirmed => "confirmed",
+                TxStatus::Failed(_) => "failed",
+                TxStatus::Pending => "pending",
+            };
+            assert_eq!(got, expected, "receipt status {receipt_status:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn nonce_too_low_after_a_successful_attempt_reports_no_error() {
+        let (monitor, mut errors, _node) = monitor_after_one_attempt(Some("0x1")).await;
+
+        monitor.handle_rpc_error(nonce_too_low(), 1).await;
+
+        assert!(errors.try_recv().is_err());
     }
 }
