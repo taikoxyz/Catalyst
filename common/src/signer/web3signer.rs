@@ -208,27 +208,34 @@ impl std::fmt::Display for JsonRpcError {
 
 impl std::error::Error for JsonRpcError {}
 
-/// op-signer's codes for a transaction it refuses as invalid (-32010) or as not allowed by the
-/// caller's policy (-32011). The same request gets the same answer, so it is not retried.
-const REFUSAL_CODES: [i64; 2] = [-32010, -32011];
+/// op-signer's code for a transaction that the caller's policy does not allow. The same request
+/// gets the same answer, so it is not retried. op-signer's other code, -32010, also reports a
+/// failed call to its key backend, such as a KMS quota error, so it is retried.
+const POLICY_REFUSAL: i64 = -32011;
 
-fn is_refusal(error: &Error) -> bool {
+fn is_policy_refusal(error: &Error) -> bool {
     error
         .downcast_ref::<JsonRpcError>()
         .and_then(|error| error.0["code"].as_i64())
-        .is_some_and(|code| REFUSAL_CODES.contains(&code))
+        == Some(POLICY_REFUSAL)
 }
 
 impl Web3Signer {
-    /// With `tls` (op-signer), the URL must be `https` and `health_status` is called once, so a
-    /// wrong URL, CA or client certificate fails here rather than at the first signature.
-    /// Without `tls` (Web3Signer), the URL is `http` or `https` and nothing is called.
+    /// With `tls` (op-signer), the URL must be `https` and `health_status` is called once.
+    /// Without `tls` (Web3Signer), the URL is `http` or `https` and `eth_accounts` must list
+    /// `address`. Either way a wrong URL or credential fails here rather than at the first
+    /// signature.
     pub async fn new(
         url: &str,
         tls: Option<SignerTls>,
         timeout: Duration,
         address: Address,
     ) -> Result<Self, Error> {
+        if address.is_zero() {
+            return Err(anyhow::anyhow!(
+                "Web3Signer: the preconfer address must not be the zero address"
+            ));
+        }
         let url = reqwest::Url::parse(url)
             .map_err(|e| anyhow::anyhow!("Web3Signer: invalid URL {url}: {e}"))?;
         match (url.scheme(), &tls) {
@@ -252,6 +259,13 @@ impl Web3Signer {
                     anyhow::anyhow!("Web3Signer: health_status got no response within {timeout:?}")
                 })?
                 .map_err(|e| anyhow::anyhow!("Web3Signer: health_status failed: {e:#}"))?;
+        } else {
+            let accounts: Vec<Address> = signer.call_with_retry("eth_accounts", &json!([])).await?;
+            if !accounts.contains(&address) {
+                return Err(anyhow::anyhow!(
+                    "Web3Signer: eth_accounts does not list {address}"
+                ));
+            }
         }
         info!("Web3Signer: signing as {address} through {}", signer.url);
         Ok(signer)
@@ -286,7 +300,9 @@ impl Web3Signer {
     /// by the configured address.
     async fn sign(&self, tx: &dyn SignableTransaction<Signature>) -> Result<Signature, Error> {
         let args = TransactionArgs::new(self.address, tx)?;
-        let raw = self.eth_sign_transaction(&args).await?;
+        let raw: Bytes = self
+            .call_with_retry("eth_signTransaction", &json!([args]))
+            .await?;
         let signed = TxEnvelope::decode_2718_exact(&raw)
             .map_err(|e| anyhow::anyhow!("Web3Signer: failed to decode signed transaction: {e}"))?;
         if signed.signature_hash() != tx.signature_hash() {
@@ -304,17 +320,20 @@ impl Web3Signer {
         Ok(*signed.signature())
     }
 
-    /// Retries failed attempts with backoff, except a refusal. The call, retries included, ends
-    /// within `timeout`.
-    async fn eth_sign_transaction(&self, args: &TransactionArgs) -> Result<Bytes, Error> {
-        let params = json!([args]);
+    /// Retries failed requests with backoff, except a policy refusal. The call, retries
+    /// included, ends within `timeout`.
+    async fn call_with_retry<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: &Value,
+    ) -> Result<T, Error> {
         let mut last_error = None;
         let attempts = async {
             let mut delay = Duration::from_millis(10);
             loop {
-                match self.call("eth_signTransaction", &params).await {
-                    Ok(raw) => return Ok(raw),
-                    Err(e) if is_refusal(&e) => return Err(e),
+                match self.call(method, params).await {
+                    Ok(result) => return Ok(result),
+                    Err(e) if is_policy_refusal(&e) => return Err(e),
                     Err(e) => last_error = Some(e),
                 }
                 tokio::time::sleep(delay).await;
@@ -324,12 +343,12 @@ impl Web3Signer {
         let result = tokio::time::timeout(self.timeout, attempts).await;
         let Ok(result) = result else {
             return Err(anyhow::anyhow!(
-                "Web3Signer: no signed transaction within {:?}, last error: {}",
+                "Web3Signer: no {method} result within {:?}, last error: {}",
                 self.timeout,
                 last_error.map_or("none".to_string(), |e| format!("{e:#}"))
             ));
         };
-        result.map_err(|e| anyhow::anyhow!("Web3Signer: eth_signTransaction refused: {e:#}"))
+        result.map_err(|e| anyhow::anyhow!("Web3Signer: {method} refused: {e:#}"))
     }
 }
 

@@ -1,8 +1,11 @@
 use crate::l1::{config::EthereumL1Config, tools, transaction_error::TransactionError};
-use crate::{metrics::Metrics, shared::alloy_tools, signer::Signer};
+use crate::{metrics::Metrics, shared::alloy_tools};
 use alloy::{
     consensus::TxType,
-    network::{Network, ReceiptResponse, TransactionBuilder, TransactionBuilder4844},
+    eips::Encodable2718,
+    network::{
+        EthereumWallet, Network, ReceiptResponse, TransactionBuilder, TransactionBuilder4844,
+    },
     primitives::{B256, FixedBytes},
     providers::{
         DynProvider, PendingTransactionBuilder, PendingTransactionError, Provider, RootProvider,
@@ -50,7 +53,7 @@ pub struct TransactionMonitorConfig {
     max_attempts_to_wait_tx: u64,
     delay_between_tx_attempts: Duration,
     execution_rpc_urls: Vec<String>,
-    signer: Arc<Signer>,
+    wallet: EthereumWallet,
 }
 
 pub struct TransactionMonitorThread {
@@ -95,7 +98,7 @@ impl TransactionMonitor {
                     config.delay_between_tx_attempts_sec,
                 ),
                 execution_rpc_urls: config.execution_rpc_urls.clone(),
-                signer: config.signer.clone(),
+                wallet: config.signer.wallet()?,
             },
             join_handle: Mutex::new(None),
             error_notification_channel,
@@ -473,14 +476,25 @@ impl TransactionMonitorThread {
         None
     }
 
+    /// Signs once and sends the same bytes to every node. A remote signer may return a
+    /// different valid signature, and so a different hash, each time it signs.
     async fn send_transaction(
         &self,
         tx: TransactionRequest,
         sending_attempt: u64,
     ) -> Option<PendingTransactionBuilder<alloy::network::Ethereum>> {
-        match self.provider.send_transaction(tx.clone()).await {
+        let signed = match tx.build(&self.config.wallet).await {
+            Ok(signed) => signed.encoded_2718(),
+            Err(e) => {
+                self.handle_rpc_error(RpcError::local_usage(e), sending_attempt)
+                    .await;
+                return None;
+            }
+        };
+        match self.provider.send_raw_transaction(&signed).await {
             Ok(pending_tx) => {
-                self.propagate_transaction_to_other_backup_nodes(tx).await;
+                self.propagate_transaction_to_other_backup_nodes(&signed)
+                    .await;
                 Some(pending_tx)
             }
             Err(e) => {
@@ -491,13 +505,13 @@ impl TransactionMonitorThread {
     }
 
     /// Recreates each backup node every time to avoid connection issues
-    async fn propagate_transaction_to_other_backup_nodes(&self, tx: TransactionRequest) {
+    async fn propagate_transaction_to_other_backup_nodes(&self, signed: &[u8]) {
         // Skip the first RPC URL since it is the main one
         for url in self.config.execution_rpc_urls.iter().skip(1) {
-            let provider = alloy_tools::construct_alloy_provider(&self.config.signer, url).await;
+            let provider = alloy_tools::create_alloy_provider_without_wallet(url).await;
             match provider {
                 Ok(provider) => {
-                    let tx = provider.send_transaction(tx.clone()).await;
+                    let tx = provider.send_raw_transaction(signed).await;
                     if let Err(e) = tx {
                         if e.to_string().contains("AlreadyKnown")
                             || e.to_string().to_lowercase().contains("already known")
