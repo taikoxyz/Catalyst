@@ -1,5 +1,5 @@
 #[cfg(test)]
-mod tls_fake;
+pub(crate) mod tls_fake;
 pub mod web3signer;
 
 use alloy::network::{EthereumWallet, TxSigner};

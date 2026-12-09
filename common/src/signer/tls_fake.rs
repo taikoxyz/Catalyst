@@ -1,16 +1,18 @@
 //! In-process remote signer for tests. It imitates op-signer, which serves JSON-RPC over mutual
-//! TLS, answers HTTP 401 when the client presents no certificate and has `health_status`, or
-//! Consensys Web3Signer over plain HTTP. The Web3Signer fake has no `health_status`, so a signer
-//! without TLS files must not depend on it.
+//! TLS, answers HTTP 401 when the client presents no certificate, has `health_status` and has no
+//! `eth_accounts`, or Consensys Web3Signer over plain HTTP, whose `eth_accounts` lists the address
+//! of [`TEST_KEY`].
 
 use super::web3signer::SignerTls;
 use alloy::{
     consensus::{SignableTransaction, TxEnvelope},
     eips::Encodable2718,
-    primitives::Bytes,
+    primitives::{Address, Bytes, Signature},
     rpc::types::TransactionRequest,
     signers::{SignerSync, local::PrivateKeySigner},
 };
+use k256::ecdsa::{RecoveryId, signature::hazmat::RandomizedPrehashSigner};
+use k256::elliptic_curve::rand_core::OsRng;
 use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair};
 use rustls::{
     RootCertStore, ServerConfig,
@@ -31,6 +33,10 @@ use tokio_rustls::TlsAcceptor;
 
 pub const TEST_KEY: &str = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
 const OTHER_KEY: &str = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d";
+
+pub fn test_address() -> Address {
+    PrivateKeySigner::from_str(TEST_KEY).unwrap().address()
+}
 
 /// A test certificate authority.
 pub struct Pki {
@@ -121,6 +127,9 @@ pub enum Behavior {
     /// Answers the first `eth_signTransaction` with a JSON-RPC error with this code, and the
     /// next ones like [`Behavior::Honest`].
     FailsOnce(i64),
+    /// Signs like [`Behavior::Honest`] with a random ECDSA nonce, as a KMS key does, so every
+    /// request gets a different valid signature.
+    Randomized,
 }
 
 /// A request the fake signer received.
@@ -279,6 +288,7 @@ impl Requests {
     async fn result(&self, peer: &Peer, body: &Value) -> Result<Value, Value> {
         match (peer, body["method"].as_str()) {
             (Peer::Tls(_), Some("health_status")) => Ok(json!("")),
+            (Peer::Http, Some("eth_accounts")) => Ok(json!([test_address()])),
             (_, Some("eth_signTransaction")) => {
                 let first = self.sign_requests.fetch_add(1, Ordering::SeqCst) == 0;
                 match self.behavior {
@@ -309,11 +319,26 @@ fn sign(args: &Value, behavior: Behavior) -> Value {
         Behavior::OtherKey => OTHER_KEY,
         _ => TEST_KEY,
     };
+    let key = PrivateKeySigner::from_str(key).unwrap();
     let tx = args.build_consensus_tx().unwrap();
-    let signature = PrivateKeySigner::from_str(key)
-        .unwrap()
-        .sign_hash_sync(&tx.signature_hash())
-        .unwrap();
+    let hash = tx.signature_hash();
+    let signature = match behavior {
+        Behavior::Randomized => {
+            let key = key.credential();
+            let signature: k256::ecdsa::Signature = key
+                .sign_prehash_with_rng(&mut OsRng, hash.as_slice())
+                .unwrap();
+            let signature = signature.normalize_s().unwrap_or(signature);
+            let recovery_id = RecoveryId::trial_recovery_from_prehash(
+                key.verifying_key(),
+                hash.as_slice(),
+                &signature,
+            )
+            .unwrap();
+            Signature::from((signature, recovery_id))
+        }
+        _ => key.sign_hash_sync(&hash).unwrap(),
+    };
     json!(Bytes::from(
         TxEnvelope::from(tx.into_signed(signature)).encoded_2718()
     ))

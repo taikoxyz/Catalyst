@@ -352,7 +352,7 @@ impl TxSigner<Signature> for Web3Signer {
 #[cfg(test)]
 mod tests {
     use super::Web3Signer;
-    use crate::signer::tls_fake::{Behavior, FakeSigner, Pki, TEST_KEY, TlsDir};
+    use crate::signer::tls_fake::{Behavior, FakeSigner, Pki, TEST_KEY, TlsDir, test_address};
     use crate::signer::{Signer, create_signer};
     use alloy::{
         consensus::{TxEip1559, TxEip4844, TxEip4844WithSidecar, TxEnvelope, TypedTransaction},
@@ -364,18 +364,12 @@ mod tests {
         },
         network::{Ethereum, NetworkWallet, TxSigner},
         primitives::{Address, B256, Bytes, TxKind, U256, address},
-        signers::local::PrivateKeySigner,
     };
     use serde_json::{Value, json};
-    use std::str::FromStr;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     const TO: Address = address!("0x1670000000000000000000000000000000010001");
-
-    fn test_address() -> Address {
-        PrivateKeySigner::from_str(TEST_KEY).unwrap().address()
-    }
 
     async fn remote_signer(fake: &FakeSigner, tls: &TlsDir) -> Result<Arc<Signer>, anyhow::Error> {
         create_signer(
@@ -473,6 +467,8 @@ mod tests {
         let local_signed = sign(&local, tx.clone()).await.unwrap().encoded_2718();
         let health_status =
             json!({"jsonrpc": "2.0", "id": 1, "method": "health_status", "params": []});
+        let eth_accounts =
+            json!({"jsonrpc": "2.0", "id": 1, "method": "eth_accounts", "params": []});
         let sign_request = json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -494,7 +490,7 @@ mod tests {
         let (web3signer, remote) = connect_web3signer(Behavior::Honest).await;
         let remote_signed = sign(&remote, tx).await.unwrap().encoded_2718();
         assert_eq!(remote_signed, local_signed, "Web3Signer");
-        assert_eq!(bodies(&web3signer), vec![sign_request]);
+        assert_eq!(bodies(&web3signer), vec![eth_accounts, sign_request]);
     }
 
     #[tokio::test]
@@ -548,21 +544,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refused_transaction_is_not_retried() {
-        for code in [-32010, -32011] {
-            let (fake, _tls, remote) = connect(Behavior::FailsOnce(code)).await;
+    async fn policy_refusal_is_not_retried() {
+        let (fake, _tls, remote) = connect(Behavior::FailsOnce(-32011)).await;
 
-            assert!(sign(&remote, eip1559_tx().into()).await.is_err());
-            assert_eq!(sign_requests(&fake), 1, "code {code}");
-        }
+        assert!(sign(&remote, eip1559_tx().into()).await.is_err());
+        assert_eq!(sign_requests(&fake), 1);
     }
 
+    /// op-signer also answers -32010 when its key backend fails, for example on a KMS quota error.
     #[tokio::test]
     async fn other_json_rpc_errors_are_retried() {
-        let (fake, _tls, remote) = connect(Behavior::FailsOnce(-32000)).await;
+        for code in [-32000, -32010] {
+            let (fake, _tls, remote) = connect(Behavior::FailsOnce(code)).await;
 
-        sign(&remote, eip1559_tx().into()).await.unwrap();
-        assert_eq!(sign_requests(&fake), 2);
+            sign(&remote, eip1559_tx().into()).await.unwrap();
+            assert_eq!(sign_requests(&fake), 2, "code {code}");
+        }
     }
 
     #[tokio::test]
@@ -626,11 +623,11 @@ mod tests {
     async fn without_tls_files_https_trusts_the_system_roots_only() {
         let fake = FakeSigner::start(&Pki::new(), Behavior::Honest).await;
         let timeout = Duration::from_millis(300);
-        let remote = Web3Signer::new(&fake.url, None, timeout, test_address())
-            .await
-            .unwrap();
 
-        assert!(remote.sign_transaction(&mut eip1559_tx()).await.is_err());
+        let err = Web3Signer::new(&fake.url, None, timeout, test_address())
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("UnknownIssuer"), "{err:#}");
         assert!(fake.seen().is_empty());
     }
 
@@ -638,14 +635,61 @@ mod tests {
     async fn url_must_be_https_with_tls_files_and_http_or_https_without() {
         let pki = Pki::new();
         let tls = TlsDir::new(&pki, &pki.issue("catalyst"));
-        let new = |url: &'static str, tls| {
-            Web3Signer::new(url, tls, Duration::from_millis(100), test_address())
-        };
+        let web3signer = FakeSigner::start_web3signer(Behavior::Honest).await;
+        let (timeout, address) = (Duration::from_millis(100), test_address());
 
-        assert!(new("http://127.0.0.1:1", Some(tls.files())).await.is_err());
-        assert!(new("ftp://127.0.0.1:1", None).await.is_err());
-        assert!(new("http://127.0.0.1:1", None).await.is_ok());
-        assert!(new("https://127.0.0.1:1", None).await.is_ok());
+        let http_with_tls = Web3Signer::new(&web3signer.url, Some(tls.files()), timeout, address);
+        assert!(http_with_tls.await.is_err());
+        let ftp = Web3Signer::new("ftp://127.0.0.1:1", None, timeout, address);
+        assert!(ftp.await.is_err());
+        assert!(web3signer.seen().is_empty());
+        let http = Web3Signer::new(&web3signer.url, None, timeout, address);
+        assert!(http.await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn web3signer_startup_requires_the_address_in_eth_accounts() {
+        let fake = FakeSigner::start_web3signer(Behavior::Honest).await;
+        let startup = |address| create_signer(Some(fake.url.clone()), None, None, Some(address));
+
+        assert!(startup(test_address()).await.is_ok());
+        assert!(startup(Address::repeat_byte(0x22)).await.is_err());
+        let methods: Vec<_> = fake
+            .seen()
+            .into_iter()
+            .map(|seen| seen.body["method"].clone())
+            .collect();
+        assert_eq!(methods, vec![json!("eth_accounts"), json!("eth_accounts")]);
+    }
+
+    #[tokio::test]
+    async fn web3signer_startup_fails_when_the_signer_is_offline() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let timeout = Duration::from_millis(300);
+
+        let started = Instant::now();
+        assert!(
+            Web3Signer::new(&url, None, timeout, test_address())
+                .await
+                .is_err()
+        );
+        assert!(started.elapsed() < timeout + Duration::from_millis(250));
+    }
+
+    #[tokio::test]
+    async fn startup_rejects_the_zero_address_without_calling_the_signer() {
+        let pki = Pki::new();
+        let op_signer = FakeSigner::start(&pki, Behavior::Honest).await;
+        let tls = TlsDir::new(&pki, &pki.issue("catalyst"));
+        let web3signer = FakeSigner::start_web3signer(Behavior::Honest).await;
+
+        for (fake, tls) in [(&op_signer, Some(tls.files())), (&web3signer, None)] {
+            let startup = create_signer(Some(fake.url.clone()), tls, None, Some(Address::ZERO));
+            assert!(startup.await.is_err(), "{}", fake.url);
+            assert!(fake.seen().is_empty(), "{}", fake.url);
+        }
     }
 
     #[tokio::test]
