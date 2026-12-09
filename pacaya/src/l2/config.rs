@@ -26,10 +26,10 @@ impl TaikoConfig {
                 .map_err(|e| anyhow::anyhow!("Failed to read JWT secret for Taiko: {}", e))?;
         let signer = create_signer(
             config.web3signer_l2_url.clone(),
+            config.web3signer_l2_id_token_audience.clone(),
             config.catalyst_node_ecdsa_private_key.clone(),
             config.preconfer_address,
-        )
-        .await?;
+        )?;
 
         Ok(Self {
             l2_rpc_url: config.l2_rpc_url.clone(),

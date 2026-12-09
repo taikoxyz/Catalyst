@@ -17,6 +17,8 @@ pub struct Config {
     pub preconfer_address: Option<Address>,
     pub web3signer_l1_url: Option<String>,
     pub web3signer_l2_url: Option<String>,
+    pub web3signer_l1_id_token_audience: Option<String>,
+    pub web3signer_l2_id_token_audience: Option<String>,
     pub catalyst_node_ecdsa_private_key: Option<String>,
     // L1
     pub l1_rpc_urls: Vec<String>,
@@ -123,6 +125,43 @@ fn get_env_with_deprecation(new_key: &str, deprecated_key: &str) -> Option<Strin
     }
 }
 
+const CATALYST_NODE_ECDSA_PRIVATE_KEY: &str = "CATALYST_NODE_ECDSA_PRIVATE_KEY";
+const PRECONFER_ADDRESS: &str = "PRECONFER_ADDRESS";
+const WEB3SIGNER_L1_URL: &str = "WEB3SIGNER_L1_URL";
+const WEB3SIGNER_L2_URL: &str = "WEB3SIGNER_L2_URL";
+const WEB3SIGNER_L1_ID_TOKEN_AUDIENCE: &str = "WEB3SIGNER_L1_ID_TOKEN_AUDIENCE";
+const WEB3SIGNER_L2_ID_TOKEN_AUDIENCE: &str = "WEB3SIGNER_L2_ID_TOKEN_AUDIENCE";
+
+/// Exactly one signer must be configured: the local private key, or the Web3Signer URLs for L1
+/// and L2 together with the preconfer address.
+fn check_signer_settings(
+    catalyst_node_ecdsa_private_key: Option<&str>,
+    preconfer_address: Option<Address>,
+    web3signer_l1_url: Option<&str>,
+    web3signer_l2_url: Option<&str>,
+    web3signer_l1_id_token_audience: Option<&str>,
+    web3signer_l2_id_token_audience: Option<&str>,
+) -> Result<(), Error> {
+    if catalyst_node_ecdsa_private_key.is_none() {
+        if web3signer_l1_url.is_none() || web3signer_l2_url.is_none() || preconfer_address.is_none()
+        {
+            return Err(anyhow::anyhow!(
+                "When {CATALYST_NODE_ECDSA_PRIVATE_KEY} is not set, {WEB3SIGNER_L1_URL}, {WEB3SIGNER_L2_URL} and {PRECONFER_ADDRESS} must be set"
+            ));
+        }
+    } else if web3signer_l1_url.is_some()
+        || web3signer_l2_url.is_some()
+        || preconfer_address.is_some()
+        || web3signer_l1_id_token_audience.is_some()
+        || web3signer_l2_id_token_audience.is_some()
+    {
+        return Err(anyhow::anyhow!(
+            "When {CATALYST_NODE_ECDSA_PRIVATE_KEY} is set, {WEB3SIGNER_L1_URL}, {WEB3SIGNER_L2_URL}, {WEB3SIGNER_L1_ID_TOKEN_AUDIENCE}, {WEB3SIGNER_L2_ID_TOKEN_AUDIENCE} and {PRECONFER_ADDRESS} must not be set"
+        ));
+    }
+    Ok(())
+}
+
 fn resolve_l2_ws_rpc_url(
     l2_rpc_url: &str,
     configured_l2_ws_rpc_url: Option<String>,
@@ -159,37 +198,25 @@ impl Config {
 
         let default_empty_address = "0x0000000000000000000000000000000000000000".to_string();
 
-        const CATALYST_NODE_ECDSA_PRIVATE_KEY: &str = "CATALYST_NODE_ECDSA_PRIVATE_KEY";
         let catalyst_node_ecdsa_private_key = std::env::var(CATALYST_NODE_ECDSA_PRIVATE_KEY).ok();
-        const PRECONFER_ADDRESS: &str = "PRECONFER_ADDRESS";
         let preconfer_address = std::env::var(PRECONFER_ADDRESS)
             .ok()
             .map(|s| {
                 Address::from_str(&s).map_err(|e| address_parse_error(PRECONFER_ADDRESS, e, &s))
             })
             .transpose()?;
-        const WEB3SIGNER_L1_URL: &str = "WEB3SIGNER_L1_URL";
         let web3signer_l1_url = std::env::var(WEB3SIGNER_L1_URL).ok();
-        const WEB3SIGNER_L2_URL: &str = "WEB3SIGNER_L2_URL";
         let web3signer_l2_url = std::env::var(WEB3SIGNER_L2_URL).ok();
-
-        if catalyst_node_ecdsa_private_key.is_none() {
-            if web3signer_l1_url.is_none()
-                || web3signer_l2_url.is_none()
-                || preconfer_address.is_none()
-            {
-                return Err(anyhow::anyhow!(
-                    "When {CATALYST_NODE_ECDSA_PRIVATE_KEY} is not set, {WEB3SIGNER_L1_URL}, {WEB3SIGNER_L2_URL} and {PRECONFER_ADDRESS} must be set"
-                ));
-            }
-        } else if web3signer_l1_url.is_some()
-            || web3signer_l2_url.is_some()
-            || preconfer_address.is_some()
-        {
-            return Err(anyhow::anyhow!(
-                "When {CATALYST_NODE_ECDSA_PRIVATE_KEY} is set, {WEB3SIGNER_L1_URL}, {WEB3SIGNER_L2_URL} and {PRECONFER_ADDRESS} must not be set"
-            ));
-        }
+        let web3signer_l1_id_token_audience = std::env::var(WEB3SIGNER_L1_ID_TOKEN_AUDIENCE).ok();
+        let web3signer_l2_id_token_audience = std::env::var(WEB3SIGNER_L2_ID_TOKEN_AUDIENCE).ok();
+        check_signer_settings(
+            catalyst_node_ecdsa_private_key.as_deref(),
+            preconfer_address,
+            web3signer_l1_url.as_deref(),
+            web3signer_l2_url.as_deref(),
+            web3signer_l1_id_token_audience.as_deref(),
+            web3signer_l2_id_token_audience.as_deref(),
+        )?;
 
         let l1_beacon_url = {
             let mut url = std::env::var("L1_BEACON_URL").unwrap_or_else(|_| {
@@ -566,6 +593,8 @@ impl Config {
             blob_indexer_url: std::env::var("BLOB_INDEXER_URL").ok(),
             web3signer_l1_url,
             web3signer_l2_url,
+            web3signer_l1_id_token_audience,
+            web3signer_l2_id_token_audience,
             l1_slot_duration_sec,
             l1_slots_per_epoch,
             preconf_heartbeat_ms,
@@ -624,6 +653,8 @@ Consensus layer timeout: {}ms,
 Blob Indexer URL: {},
 Web3signer L1 URL: {},
 Web3signer L2 URL: {},
+Web3signer L1 ID token audience: {},
+Web3signer L2 ID token audience: {},
 L1 slot duration: {}s
 L1 slots per epoch: {}
 L2 slot duration (heart beat): {}
@@ -688,6 +719,14 @@ internal server port: {}
             config.blob_indexer_url.as_deref().unwrap_or("not set"),
             config.web3signer_l1_url.as_deref().unwrap_or("not set"),
             config.web3signer_l2_url.as_deref().unwrap_or("not set"),
+            config
+                .web3signer_l1_id_token_audience
+                .as_deref()
+                .unwrap_or("not set"),
+            config
+                .web3signer_l2_id_token_audience
+                .as_deref()
+                .unwrap_or("not set"),
             config.l1_slot_duration_sec,
             config.l1_slots_per_epoch,
             config.preconf_heartbeat_ms,
@@ -737,7 +776,39 @@ internal server port: {}
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_l2_ws_rpc_url;
+    use super::{check_signer_settings, resolve_l2_ws_rpc_url};
+    use alloy::primitives::Address;
+
+    const KEY: Option<&str> = Some("0x01");
+    const ADDRESS: Option<Address> = Some(Address::repeat_byte(1));
+    const L1_URL: Option<&str> = Some("https://l1-signer.example");
+    const L2_URL: Option<&str> = Some("https://l2-signer.example");
+    const AUDIENCE: Option<&str> = Some("https://signer.example");
+
+    #[test]
+    fn signer_settings_accept_local_key_alone() {
+        assert!(check_signer_settings(KEY, None, None, None, None, None).is_ok());
+    }
+
+    #[test]
+    fn signer_settings_accept_remote_signer_alone() {
+        assert!(check_signer_settings(None, ADDRESS, L1_URL, L2_URL, None, None).is_ok());
+        assert!(check_signer_settings(None, ADDRESS, L1_URL, L2_URL, AUDIENCE, AUDIENCE).is_ok());
+    }
+
+    #[test]
+    fn signer_settings_reject_local_key_and_remote_signer() {
+        assert!(check_signer_settings(KEY, ADDRESS, L1_URL, L2_URL, None, None).is_err());
+        assert!(check_signer_settings(KEY, None, L1_URL, None, None, None).is_err());
+        assert!(check_signer_settings(KEY, None, None, None, None, AUDIENCE).is_err());
+    }
+
+    #[test]
+    fn signer_settings_reject_no_signer() {
+        assert!(check_signer_settings(None, None, None, None, None, None).is_err());
+        assert!(check_signer_settings(None, ADDRESS, L1_URL, None, AUDIENCE, None).is_err());
+        assert!(check_signer_settings(None, None, L1_URL, L2_URL, None, None).is_err());
+    }
 
     #[test]
     fn explicit_l2_ws_rpc_url_is_used_with_http_rpc() {

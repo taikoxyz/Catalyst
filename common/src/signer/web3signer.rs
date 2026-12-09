@@ -1,253 +1,464 @@
-use crate::utils::rpc_client::JSONRPCClient;
+use super::id_token::IdTokenSource;
+use crate::utils::retry::backoff_retry_with_timeout;
 use alloy::{
     consensus::{
-        Transaction, TxEnvelope,
+        TxEnvelope,
         transaction::{SignableTransaction, SignerRecoverable},
     },
+    eips::{Decodable2718, eip2930::AccessList},
     network::TxSigner,
-    primitives::{Address, Signature as EcdsaSignature},
+    primitives::{Address, B256, Bytes, Signature, U256},
     signers::{Error as SignerError, Result as SignerResult},
 };
 use anyhow::Error;
 use async_trait::async_trait;
-use hex;
-use serde_json::{Map, Value};
-use std::sync::Arc;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::time::Duration;
-use tracing::{debug, error, info};
+use tracing::info;
 
+/// Signs transactions for one configured address through a JSON-RPC signer that implements
+/// `eth_signTransaction`, such as Web3Signer.
 #[derive(Debug)]
 pub struct Web3Signer {
-    client: JSONRPCClient,
-}
-
-impl Web3Signer {
-    pub async fn new(
-        rpc_url: &str,
-        timeout: Duration,
-        signer_address: &str,
-    ) -> Result<Self, Error> {
-        info!("Web3Signer: Creating new Web3Signer with URL: {}", rpc_url);
-        let client = JSONRPCClient::new_with_timeout(rpc_url, timeout)?;
-        if !Self::is_signer_key_available(&client, signer_address).await? {
-            return Err(anyhow::anyhow!(
-                "Web3Signer: Signer key is not available for address {}",
-                signer_address
-            ));
-        }
-        Ok(Self { client })
-    }
-
-    async fn is_signer_key_available(
-        client: &JSONRPCClient,
-        signer_address: &str,
-    ) -> Result<bool, Error> {
-        let response = client
-            .call_method_with_retry("eth_accounts", vec![])
-            .await
-            .map_err(|e| anyhow::anyhow!("Web3Signer: Failed to get available accounts: {}", e))?;
-        let accounts = response.as_array().ok_or(anyhow::anyhow!(
-            "Web3Signer: Failed to decode available accounts"
-        ))?;
-        info!("Web3Signer: Available accounts: {:?}", accounts);
-        Ok(accounts
-            .iter()
-            .map(|account| account.as_str().unwrap_or("").to_lowercase())
-            .any(|account| account == signer_address.to_lowercase()))
-    }
-
-    pub async fn sign_transaction(
-        &self,
-        tx: &dyn Transaction,
-        from: Address,
-    ) -> Result<Vec<u8>, Error> {
-        tracing::debug!("Web3Signer signing transaction, source_address: {:?}", from,);
-
-        if !tx.is_eip4844() && !tx.is_eip1559() {
-            return Err(anyhow::anyhow!(
-                "Web3Signer: Transaction is not any of the supported types (EIP-1559, EIP-4844)"
-            ));
-        }
-
-        // Construct transaction object similar to the provided JSON structure
-        let mut tx_obj = Map::new();
-        tx_obj.insert("from".to_string(), Value::String(from.to_string()));
-
-        let to = tx
-            .to()
-            .ok_or(anyhow::anyhow!("Web3Signer: Transaction to is not set"))?;
-        tx_obj.insert("to".to_string(), Value::String(to.to_string()));
-        tx_obj.insert("gas".to_string(), Value::String(tx.gas_limit().to_string()));
-        tx_obj.insert("nonce".to_string(), Value::String(tx.nonce().to_string()));
-        if let Some(chain_id) = tx.chain_id() {
-            tx_obj.insert("chainId".to_string(), Value::String(chain_id.to_string()));
-        }
-        tx_obj.insert("data".to_string(), Value::String(hex::encode(tx.input())));
-        tx_obj.insert("value".to_string(), Value::String(tx.value().to_string()));
-
-        let max_priority_fee_per_gas = tx.max_priority_fee_per_gas().ok_or(anyhow::anyhow!(
-            "Web3Signer: Transaction max_priority_fee_per_gas is not set"
-        ))?;
-        tx_obj.insert(
-            "maxPriorityFeePerGas".to_string(),
-            Value::String(max_priority_fee_per_gas.to_string()),
-        );
-        tx_obj.insert(
-            "maxFeePerGas".to_string(),
-            Value::String(tx.max_fee_per_gas().to_string()),
-        );
-
-        if tx.is_eip4844() {
-            let max_fee_per_blob_gas = tx.max_fee_per_blob_gas().ok_or(anyhow::anyhow!(
-                "Web3Signer: Transaction max_fee_per_blob_gas is not set"
-            ))?;
-            tx_obj.insert(
-                "maxFeePerBlobGas".to_string(),
-                Value::String(max_fee_per_blob_gas.to_string()),
-            );
-
-            if let Some(blob_versioned_hashes) = tx.blob_versioned_hashes() {
-                let commitments = blob_versioned_hashes
-                    .iter()
-                    .map(|h| Value::String(hex::encode(h)))
-                    .collect::<Vec<_>>();
-                tx_obj.insert("blobVersionedHashes".to_string(), Value::Array(commitments));
-            } else {
-                return Err(anyhow::anyhow!(
-                    "Web3Signer: Transaction sidecar is not set for EIP-4844 transaction"
-                ));
-            }
-        }
-
-        let response = self
-            .client
-            .call_method_with_retry("eth_signTransaction", vec![Value::Object(tx_obj)])
-            .await
-            .map_err(|e| anyhow::anyhow!("Web3Signer: Failed to sign transaction: {}", e))?;
-
-        if let Some(signature) = response.as_str().map(|s| s.strip_prefix("0x").unwrap_or(s)) {
-            return hex::decode(signature)
-                .map_err(|e| anyhow::anyhow!("Web3Signer: Failed to decode signature: {}", e));
-        }
-
-        Err(anyhow::anyhow!(
-            "Web3Signer: Failed to sign transaction: {}",
-            response
-        ))
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct Web3TxSigner {
-    inner: Arc<Web3Signer>,
+    url: reqwest::Url,
     address: Address,
+    timeout: Duration,
+    http: reqwest::Client,
+    id_token: Option<IdTokenSource>,
 }
 
-impl Web3TxSigner {
-    pub fn new(signer: Arc<Web3Signer>, address: Address) -> Result<Self, Error> {
+/// `eth_signTransaction` parameters with geth `TransactionArgs` field names. Blobs, KZG
+/// commitments and proofs are never sent: the caller keeps the sidecar and attaches it after
+/// signing.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TransactionArgs {
+    from: Address,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    to: Option<Address>,
+    #[serde(with = "alloy::serde::quantity")]
+    gas: u64,
+    #[serde(with = "alloy::serde::quantity")]
+    max_fee_per_gas: u128,
+    #[serde(
+        with = "alloy::serde::quantity::opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    max_priority_fee_per_gas: Option<u128>,
+    value: U256,
+    #[serde(with = "alloy::serde::quantity")]
+    nonce: u64,
+    data: Bytes,
+    #[serde(
+        with = "alloy::serde::quantity::opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    chain_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    access_list: Option<AccessList>,
+    #[serde(
+        with = "alloy::serde::quantity::opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    max_fee_per_blob_gas: Option<u128>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blob_versioned_hashes: Option<Vec<B256>>,
+}
+
+impl TransactionArgs {
+    fn new(from: Address, tx: &dyn SignableTransaction<Signature>) -> Result<Self, Error> {
+        if !tx.is_eip1559() && !tx.is_eip4844() {
+            return Err(anyhow::anyhow!(
+                "Web3Signer: transaction type {} is not supported (EIP-1559, EIP-4844)",
+                tx.ty()
+            ));
+        }
         Ok(Self {
-            inner: signer,
-            address,
+            from,
+            to: tx.to(),
+            gas: tx.gas_limit(),
+            max_fee_per_gas: tx.max_fee_per_gas(),
+            max_priority_fee_per_gas: tx.max_priority_fee_per_gas(),
+            value: tx.value(),
+            nonce: tx.nonce(),
+            data: tx.input().clone(),
+            chain_id: tx.chain_id(),
+            access_list: tx.access_list().filter(|list| !list.is_empty()).cloned(),
+            max_fee_per_blob_gas: tx.max_fee_per_blob_gas(),
+            blob_versioned_hashes: tx.blob_versioned_hashes().map(<[B256]>::to_vec),
         })
     }
 }
 
+#[derive(Deserialize)]
+struct JsonRpcResponse {
+    result: Option<Bytes>,
+    error: Option<Value>,
+}
+
+impl Web3Signer {
+    /// With `id_token_audience` set, each request carries a Google ID token for that audience
+    /// from the GCE metadata server.
+    pub fn new(
+        url: &str,
+        timeout: Duration,
+        address: Address,
+        id_token_audience: Option<String>,
+    ) -> Result<Self, Error> {
+        info!(
+            "Web3Signer: signing as {} through {}, ID token auth: {}",
+            address,
+            url,
+            id_token_audience.is_some()
+        );
+        let url = reqwest::Url::parse(url)
+            .map_err(|e| anyhow::anyhow!("Web3Signer: invalid URL {url}: {e}"))?;
+        let http = reqwest::Client::builder().timeout(timeout).build()?;
+        let id_token = id_token_audience
+            .map(|audience| IdTokenSource::new(http.clone(), &audience))
+            .transpose()?;
+        Ok(Self {
+            url,
+            address,
+            timeout,
+            http,
+            id_token,
+        })
+    }
+
+    /// Signs remotely, then accepts the result only if it is the requested transaction signed
+    /// by the configured address.
+    async fn sign(&self, tx: &dyn SignableTransaction<Signature>) -> Result<Signature, Error> {
+        let args = TransactionArgs::new(self.address, tx)?;
+        let raw = self.eth_sign_transaction(&args).await?;
+        let signed = TxEnvelope::decode_2718_exact(&raw)
+            .map_err(|e| anyhow::anyhow!("Web3Signer: failed to decode signed transaction: {e}"))?;
+        if signed.signature_hash() != tx.signature_hash() {
+            return Err(anyhow::anyhow!(
+                "Web3Signer: signed transaction differs from the requested transaction"
+            ));
+        }
+        let sender = signed.recover_signer()?;
+        if sender != self.address {
+            return Err(anyhow::anyhow!(
+                "Web3Signer: transaction signed by {sender}, expected {}",
+                self.address
+            ));
+        }
+        Ok(*signed.signature())
+    }
+
+    async fn eth_sign_transaction(&self, args: &TransactionArgs) -> Result<Bytes, Error> {
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "eth_signTransaction",
+            "params": [args],
+        });
+        backoff_retry_with_timeout(
+            || async {
+                let mut request = self.http.post(self.url.clone()).json(&body);
+                if let Some(id_token) = &self.id_token {
+                    request = request.bearer_auth(id_token.token().await?);
+                }
+                let response: JsonRpcResponse =
+                    request.send().await?.error_for_status()?.json().await?;
+                match (response.result, response.error) {
+                    (Some(raw), None) => Ok(raw),
+                    (_, Some(error)) => Err(anyhow::anyhow!("JSON-RPC error: {error}")),
+                    (None, None) => Err(anyhow::anyhow!("JSON-RPC response has no result")),
+                }
+            },
+            Duration::from_millis(10),
+            Duration::from_secs(1),
+            self.timeout,
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("Web3Signer: eth_signTransaction failed: {e}"))
+    }
+}
+
 #[async_trait]
-impl TxSigner<EcdsaSignature> for Web3TxSigner {
+impl TxSigner<Signature> for Web3Signer {
     fn address(&self) -> Address {
         self.address
     }
 
     async fn sign_transaction(
         &self,
-        tx: &mut dyn SignableTransaction<EcdsaSignature>,
-    ) -> SignerResult<EcdsaSignature> {
-        let web3signer_signed_tx = match self.inner.sign_transaction(tx, self.address).await {
-            Ok(web3signer_signed_tx) => web3signer_signed_tx,
-            Err(err) => {
-                return Err(SignerError::Other(err.into()));
-            }
-        };
-
-        let tx_envelope: TxEnvelope =
-            match alloy_rlp::Decodable::decode(&mut web3signer_signed_tx.as_slice()) {
-                Ok(tx_envelope) => tx_envelope,
-                Err(err) => {
-                    return Err(SignerError::Other(err.into()));
-                }
-            };
-
-        if !check_signer_correctness(&tx_envelope, self.address).await {
-            return Err(SignerError::Other(
-                anyhow::anyhow!("Wrong signer received from Web3Signer").into(),
-            ));
-        }
-
-        Ok(*tx_envelope.signature())
+        tx: &mut dyn SignableTransaction<Signature>,
+    ) -> SignerResult<Signature> {
+        self.sign(tx)
+            .await
+            .map_err(|e| SignerError::Other(e.into()))
     }
-}
-
-async fn check_signer_correctness(tx_envelope: &TxEnvelope, from: Address) -> bool {
-    let signer = match tx_envelope.recover_signer() {
-        Ok(signer) => signer,
-        Err(e) => {
-            error!("Failed to recover signer from transaction: {}", e);
-            return false;
-        }
-    };
-    debug!("Web3Signer signed tx From: {}", signer);
-
-    if signer != from {
-        error!("Signer mismatch: expected {} but got {}", from, signer);
-        return false;
-    }
-
-    true
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::super::id_token::tests::{AUDIENCE, fake_id_token, identity_mock};
+    use crate::signer::{Signer, create_signer};
+    use alloy::{
+        consensus::{
+            SignableTransaction, TxEip1559, TxEip4844, TxEip4844WithSidecar, TxEnvelope,
+            TypedTransaction,
+        },
+        eips::{
+            Encodable2718,
+            eip2930::{AccessList, AccessListItem},
+            eip4844::{Blob, BlobTransactionSidecar, Bytes48},
+            eip7594::BlobTransactionSidecarVariant,
+        },
+        network::{Ethereum, NetworkWallet},
+        primitives::{Address, B256, Bytes, TxKind, U256, address},
+        rpc::types::TransactionRequest,
+        signers::{SignerSync, local::PrivateKeySigner},
+    };
+    use mockito::Matcher;
+    use serde_json::{Value, json};
+    use std::str::FromStr;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    const TEST_KEY: &str = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+    const OTHER_KEY: &str = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d";
+    const TO: Address = address!("0x1670000000000000000000000000000000010001");
+    /// Set only in the child process of `sends_cached_id_token_from_metadata_server`.
+    const FAKE_SIGNER_URL_ENV: &str = "CATALYST_TEST_FAKE_WEB3SIGNER_URL";
+
+    fn test_address() -> Address {
+        PrivateKeySigner::from_str(TEST_KEY).unwrap().address()
+    }
+
+    #[derive(Clone, Copy)]
+    enum FakeSigner {
+        Honest,
+        OtherKey,
+        ChangedNonce,
+    }
+
+    /// Rebuilds the transaction from the request's `TransactionArgs` and signs it, the way a
+    /// signing service does.
+    fn fake_sign(request: &mockito::Request, fake: FakeSigner) -> Vec<u8> {
+        let body: Value = serde_json::from_slice(request.body().unwrap()).unwrap();
+        let mut args: TransactionRequest =
+            serde_json::from_value(body["params"][0].clone()).unwrap();
+        let key = match fake {
+            FakeSigner::OtherKey => OTHER_KEY,
+            FakeSigner::Honest | FakeSigner::ChangedNonce => TEST_KEY,
+        };
+        if let FakeSigner::ChangedNonce = fake {
+            args.nonce = args.nonce.map(|nonce| nonce + 1);
+        }
+        let tx = args.build_consensus_tx().unwrap();
+        let signature = PrivateKeySigner::from_str(key)
+            .unwrap()
+            .sign_hash_sync(&tx.signature_hash())
+            .unwrap();
+        let signed = TxEnvelope::from(tx.into_signed(signature));
+        serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": body["id"],
+            "result": Bytes::from(signed.encoded_2718()),
+        }))
+        .unwrap()
+    }
+
+    fn fake_signer(server: &mut mockito::Server, fake: FakeSigner) -> mockito::Mock {
+        server
+            .mock("POST", "/")
+            .with_header("content-type", "application/json")
+            .with_body_from_request(move |request| fake_sign(request, fake))
+    }
+
+    fn remote_signer(url: String, id_token_audience: Option<String>) -> Arc<Signer> {
+        create_signer(Some(url), id_token_audience, None, Some(test_address())).unwrap()
+    }
+
+    async fn sign(
+        signer: &Signer,
+        tx: TypedTransaction,
+    ) -> Result<TxEnvelope, alloy::signers::Error> {
+        NetworkWallet::<Ethereum>::sign_transaction_from(
+            &signer.wallet().unwrap(),
+            signer.get_address(),
+            tx,
+        )
+        .await
+    }
+
+    fn eip1559_tx() -> TxEip1559 {
+        TxEip1559 {
+            chain_id: 167_000,
+            nonce: 7,
+            gas_limit: 500_000,
+            max_fee_per_gas: 30_000_000_000,
+            max_priority_fee_per_gas: 1_000_000_000,
+            to: TxKind::Call(TO),
+            value: U256::from(1_000_000_000_000_000_000u128),
+            access_list: AccessList::default(),
+            input: Bytes::from_static(&[0xde, 0xad, 0xbe, 0xef]),
+        }
+    }
+
+    fn eip4844_tx() -> TxEip4844WithSidecar {
+        TxEip4844WithSidecar {
+            tx: TxEip4844 {
+                chain_id: 1,
+                nonce: 8,
+                gas_limit: 1_000_000,
+                max_fee_per_gas: 30_000_000_000,
+                max_priority_fee_per_gas: 1_000_000_000,
+                to: TO,
+                value: U256::ZERO,
+                access_list: AccessList(vec![AccessListItem {
+                    address: TO,
+                    storage_keys: vec![B256::repeat_byte(2)],
+                }]),
+                blob_versioned_hashes: vec![B256::repeat_byte(1)],
+                max_fee_per_blob_gas: 2_000_000_000,
+                input: Bytes::from_static(&[0x01]),
+            },
+            sidecar: BlobTransactionSidecarVariant::Eip4844(BlobTransactionSidecar {
+                blobs: vec![Blob::ZERO],
+                commitments: vec![Bytes48::ZERO],
+                proofs: vec![Bytes48::ZERO],
+            }),
+        }
+    }
+
+    /// Signs `tx` with the local key and through the fake signer, which only answers a request
+    /// whose `TransactionArgs` equal `expected_args`.
+    async fn assert_remote_matches_local(tx: TypedTransaction, expected_args: Value) {
+        let mut server = mockito::Server::new_async().await;
+        let mock = fake_signer(&mut server, FakeSigner::Honest)
+            .match_body(Matcher::Json(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "eth_signTransaction",
+                "params": [expected_args],
+            })))
+            .expect(1)
+            .create_async()
+            .await;
+        let remote = remote_signer(server.url(), None);
+        let local = create_signer(None, None, Some(TEST_KEY.to_string()), None).unwrap();
+
+        let remote_signed = sign(&remote, tx.clone()).await.unwrap();
+        let local_signed = sign(&local, tx).await.unwrap();
+
+        assert_eq!(remote_signed.encoded_2718(), local_signed.encoded_2718());
+        mock.assert_async().await;
+    }
 
     #[tokio::test]
-    async fn test_is_signer_key_available() {
+    async fn remote_eip1559_signature_matches_local_key() {
+        let expected_args = json!({
+            "from": test_address(),
+            "to": TO,
+            "gas": "0x7a120",
+            "maxFeePerGas": "0x6fc23ac00",
+            "maxPriorityFeePerGas": "0x3b9aca00",
+            "value": "0xde0b6b3a7640000",
+            "nonce": "0x7",
+            "data": "0xdeadbeef",
+            "chainId": "0x28c58",
+        });
+        assert_remote_matches_local(eip1559_tx().into(), expected_args).await;
+    }
+
+    #[tokio::test]
+    async fn remote_eip4844_signature_matches_local_key_without_sending_blobs() {
+        let expected_args = json!({
+            "from": test_address(),
+            "to": TO,
+            "gas": "0xf4240",
+            "maxFeePerGas": "0x6fc23ac00",
+            "maxPriorityFeePerGas": "0x3b9aca00",
+            "value": "0x0",
+            "nonce": "0x8",
+            "data": "0x01",
+            "chainId": "0x1",
+            "accessList": [{"address": TO, "storageKeys": [B256::repeat_byte(2)]}],
+            "maxFeePerBlobGas": "0x77359400",
+            "blobVersionedHashes": [B256::repeat_byte(1)],
+        });
+        assert_remote_matches_local(eip4844_tx().into(), expected_args).await;
+    }
+
+    async fn sign_with(fake: FakeSigner) -> Result<TxEnvelope, alloy::signers::Error> {
         let mut server = mockito::Server::new_async().await;
-        let server_url = &server.url();
-        server
-            .mock("POST", "/")
-            .match_body(mockito::Matcher::Regex(".*\"id\":1.*eth_accounts.*".to_string()))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(
-                r#"{"jsonrpc":"2.0","id":1,"result":["0x614561d2d143621e126e87831aef287678b442b8","0x7901203a6137eb823103680d7a899b2577b96d44"]}"#,
-            )
-            .create_async().await;
+        let _mock = fake_signer(&mut server, fake).create_async().await;
+        sign(&remote_signer(server.url(), None), eip1559_tx().into()).await
+    }
 
-        server
-            .mock("POST", "/")
-            .match_body(mockito::Matcher::Regex(".*\"id\":2.*eth_accounts.*".to_string()))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(
-                r#"{"jsonrpc":"2.0","id":2,"result":["0x614561d2d143621e126e87831aef287678b442b8","0x7901203a6137eb823103680d7a899b2577b96d44"]}"#,
-            )
-            .create_async().await;
+    #[tokio::test]
+    async fn rejects_transaction_signed_by_another_key() {
+        assert!(sign_with(FakeSigner::OtherKey).await.is_err());
+    }
 
-        let client = JSONRPCClient::new_with_timeout(server_url, Duration::from_secs(1)).unwrap();
+    #[tokio::test]
+    async fn rejects_signed_transaction_with_changed_fields() {
+        assert!(sign_with(FakeSigner::ChangedNonce).await.is_err());
+    }
 
-        let available_address = "0x614561D2D143621E126E87831AEF287678B442B8";
-        let unavailable_address = "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+    #[tokio::test]
+    async fn sends_no_authorization_header_without_audience() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = fake_signer(&mut server, FakeSigner::Honest)
+            .match_header("authorization", Matcher::Missing)
+            .expect(1)
+            .create_async()
+            .await;
+
+        sign(&remote_signer(server.url(), None), eip1559_tx().into())
+            .await
+            .unwrap();
+        mock.assert_async().await;
+    }
+
+    /// `std::env::set_var` is unsafe in edition 2024, so the signing half runs in a child test
+    /// process started with `GCE_METADATA_HOST` pointing at the fake metadata server.
+    #[tokio::test]
+    async fn sends_cached_id_token_from_metadata_server() {
+        if let Ok(signer_url) = std::env::var(FAKE_SIGNER_URL_ENV) {
+            let remote = remote_signer(signer_url, Some(AUDIENCE.to_string()));
+            sign(&remote, eip1559_tx().into()).await.unwrap();
+            sign(&remote, eip1559_tx().into()).await.unwrap();
+            return;
+        }
+
+        let token = fake_id_token(Duration::from_secs(3600));
+        let mut metadata = mockito::Server::new_async().await;
+        let metadata_mock = identity_mock(&mut metadata, &token)
+            .expect(1)
+            .create_async()
+            .await;
+        let mut signer = mockito::Server::new_async().await;
+        let signer_mock = fake_signer(&mut signer, FakeSigner::Honest)
+            .match_header("authorization", format!("Bearer {token}").as_str())
+            .expect(2)
+            .create_async()
+            .await;
+
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let test_name = format!("{module}::sends_cached_id_token_from_metadata_server");
+        let child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([test_name.as_str(), "--exact", "--nocapture"])
+            .env("GCE_METADATA_HOST", metadata.host_with_port())
+            .env(FAKE_SIGNER_URL_ENV, signer.url())
+            .output()
+            .await
+            .unwrap();
 
         assert!(
-            Web3Signer::is_signer_key_available(&client, available_address)
-                .await
-                .unwrap()
+            child.status.success(),
+            "child test failed:\n{}\n{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
         );
-
-        assert!(
-            !Web3Signer::is_signer_key_available(&client, unavailable_address)
-                .await
-                .unwrap()
-        );
+        metadata_mock.assert_async().await;
+        signer_mock.assert_async().await;
     }
 }
