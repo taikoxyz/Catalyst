@@ -1,5 +1,6 @@
-//! In-process remote signer for tests. It serves JSON-RPC over TLS and, like op-signer, answers
-//! HTTP 401 when the client presents no certificate.
+//! In-process remote signer for tests. It imitates op-signer, which serves JSON-RPC over mutual
+//! TLS, answers HTTP 401 when the client presents no certificate and has `health_status`, or
+//! Consensys Web3Signer, which serves plain HTTP and has no `health_status`.
 
 use super::web3signer::SignerTls;
 use alloy::{
@@ -116,12 +117,15 @@ pub enum Behavior {
     ChangedNonce,
     /// Answers `health_status` and never answers `eth_signTransaction`.
     NeverAnswersSigning,
+    /// Answers the first `eth_signTransaction` with a JSON-RPC error with this code, and the
+    /// next ones like [`Behavior::Honest`].
+    FailsOnce(i64),
 }
 
 /// A request the fake signer received.
 #[derive(Clone)]
 pub struct Seen {
-    /// Index of the TLS connection, in accept order.
+    /// Index of the connection, in accept order.
     pub connection: usize,
     pub client_cert: Option<CertificateDer<'static>>,
     pub body: Value,
@@ -134,8 +138,8 @@ pub struct FakeSigner {
 }
 
 impl FakeSigner {
-    /// Serves with a certificate for 127.0.0.1 issued by `pki`, and accepts client certificates
-    /// issued by `pki`.
+    /// A fake op-signer. Serves with a certificate for 127.0.0.1 issued by `pki`, and accepts
+    /// client certificates issued by `pki`.
     pub async fn start(pki: &Pki, behavior: Behavior) -> Self {
         let server_cert = pki.issue("127.0.0.1");
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
@@ -155,15 +159,20 @@ impl FakeSigner {
                 PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(server_cert.key.serialize_der())),
             )
             .unwrap();
+        Self::serve(Some(TlsAcceptor::from(Arc::new(config))), behavior).await
+    }
+
+    /// A fake Web3Signer over plain HTTP.
+    pub async fn start_web3signer(behavior: Behavior) -> Self {
+        Self::serve(None, behavior).await
+    }
+
+    async fn serve(tls: Option<TlsAcceptor>, behavior: Behavior) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("https://{}", listener.local_addr().unwrap());
+        let scheme = if tls.is_some() { "https" } else { "http" };
+        let url = format!("{scheme}://{}", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let server = tokio::spawn(serve(
-            listener,
-            TlsAcceptor::from(Arc::new(config)),
-            behavior,
-            seen.clone(),
-        ));
+        let server = tokio::spawn(serve(listener, tls, behavior, seen.clone()));
         Self { url, seen, server }
     }
 
@@ -180,15 +189,24 @@ impl Drop for FakeSigner {
 
 async fn serve(
     listener: TcpListener,
-    acceptor: TlsAcceptor,
+    tls: Option<TlsAcceptor>,
     behavior: Behavior,
     seen: Arc<Mutex<Vec<Seen>>>,
 ) {
+    let sign_requests = Arc::new(AtomicUsize::new(0));
     for connection in 0.. {
         let (tcp, _) = listener.accept().await.unwrap();
-        let acceptor = acceptor.clone();
-        let seen = seen.clone();
+        let tls = tls.clone();
+        let requests = Requests {
+            connection,
+            behavior,
+            seen: seen.clone(),
+            sign_requests: sign_requests.clone(),
+        };
         tokio::spawn(async move {
+            let Some(acceptor) = tls else {
+                return requests.answer(BufReader::new(tcp), Peer::Http).await;
+            };
             let Ok(tls) = acceptor.accept(tcp).await else {
                 return;
             };
@@ -198,41 +216,84 @@ async fn serve(
                 .peer_certificates()
                 .and_then(|certs| certs.first())
                 .cloned();
-            let mut stream = BufReader::new(tls);
-            while let Some(body) = read_request(&mut stream).await {
-                let body: Value = serde_json::from_slice(&body).unwrap();
-                seen.lock().unwrap().push(Seen {
-                    connection,
-                    client_cert: client_cert.clone(),
-                    body: body.clone(),
-                });
-                let (status, response) = if client_cert.is_none() {
-                    (
-                        "401 Unauthorized",
-                        json!("client certificate was not provided"),
-                    )
-                } else {
-                    let result = match (body["method"].as_str(), behavior) {
-                        (Some("health_status"), _) => json!(""),
-                        (Some("eth_signTransaction"), Behavior::NeverAnswersSigning) => {
-                            return std::future::pending().await;
-                        }
-                        (Some("eth_signTransaction"), _) => sign(&body["params"][0], behavior),
-                        (method, _) => panic!("unexpected method {method:?}"),
-                    };
-                    (
-                        "200 OK",
-                        json!({"jsonrpc": "2.0", "id": body["id"], "result": result}),
-                    )
+            requests
+                .answer(BufReader::new(tls), Peer::Tls(client_cert))
+                .await;
+        });
+    }
+}
+
+/// How a client reached the fake.
+enum Peer {
+    /// Plain HTTP, as Web3Signer serves it.
+    Http,
+    /// Mutual TLS, as op-signer serves it, with the client certificate if one was presented.
+    Tls(Option<CertificateDer<'static>>),
+}
+
+/// Answers the requests on one connection.
+struct Requests {
+    connection: usize,
+    behavior: Behavior,
+    seen: Arc<Mutex<Vec<Seen>>>,
+    /// `eth_signTransaction` requests received on all connections.
+    sign_requests: Arc<AtomicUsize>,
+}
+
+impl Requests {
+    async fn answer(&self, mut stream: impl AsyncBufRead + AsyncWrite + Unpin, peer: Peer) {
+        let client_cert = match &peer {
+            Peer::Http => None,
+            Peer::Tls(cert) => cert.clone(),
+        };
+        while let Some(body) = read_request(&mut stream).await {
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            self.seen.lock().unwrap().push(Seen {
+                connection: self.connection,
+                client_cert: client_cert.clone(),
+                body: body.clone(),
+            });
+            let (status, response) = if let Peer::Tls(None) = peer {
+                (
+                    "401 Unauthorized",
+                    json!("client certificate was not provided"),
+                )
+            } else {
+                let response = match self.result(&peer, &body).await {
+                    Ok(result) => json!({"jsonrpc": "2.0", "id": body["id"], "result": result}),
+                    Err(error) => json!({"jsonrpc": "2.0", "id": body["id"], "error": error}),
                 };
-                if write_response(&mut stream, status, &response)
-                    .await
-                    .is_err()
-                {
-                    return;
+                ("200 OK", response)
+            };
+            if write_response(&mut stream, status, &response)
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    }
+
+    /// The JSON-RPC result or error for an authenticated request.
+    async fn result(&self, peer: &Peer, body: &Value) -> Result<Value, Value> {
+        match (peer, body["method"].as_str()) {
+            (Peer::Tls(_), Some("health_status")) => Ok(json!("")),
+            (_, Some("eth_signTransaction")) => {
+                let first = self.sign_requests.fetch_add(1, Ordering::SeqCst) == 0;
+                match self.behavior {
+                    Behavior::NeverAnswersSigning => std::future::pending().await,
+                    Behavior::FailsOnce(code) if first => Err(json!({
+                        "code": code,
+                        "message": "refused by the fake signer",
+                    })),
+                    behavior => Ok(sign(&body["params"][0], behavior)),
                 }
             }
-        });
+            (_, method) => Err(json!({
+                "code": -32601,
+                "message": format!("method {method:?} not found"),
+            })),
+        }
     }
 }
 

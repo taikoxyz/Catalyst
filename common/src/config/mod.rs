@@ -824,6 +824,11 @@ mod tests {
     }
 
     #[test]
+    fn signer_settings_accept_remote_signer_without_tls_files() {
+        assert!(check_signer_settings(None, ADDRESS, L1_URL, L2_URL, None).is_ok());
+    }
+
+    #[test]
     fn signer_settings_reject_local_key_and_remote_signer() {
         let tls = tls();
         assert!(check_signer_settings(KEY, ADDRESS, L1_URL, L2_URL, Some(&tls)).is_err());
@@ -839,7 +844,7 @@ mod tests {
     #[test]
     fn signer_settings_reject_partial_remote_signer() {
         let tls = tls();
-        assert!(check_signer_settings(None, ADDRESS, L1_URL, L2_URL, None).is_err());
+        assert!(check_signer_settings(None, ADDRESS, L1_URL, None, None).is_err());
         assert!(check_signer_settings(None, ADDRESS, L1_URL, None, Some(&tls)).is_err());
         assert!(check_signer_settings(None, None, L1_URL, L2_URL, Some(&tls)).is_err());
     }
