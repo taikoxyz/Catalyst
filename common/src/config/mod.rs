@@ -2,6 +2,7 @@ mod config_trait;
 pub use config_trait::ConfigTrait;
 
 use crate::shared::alloy_tools::{RpcTransport, parse_rpc_transport};
+use crate::signer::web3signer::SignerTls;
 use alloy::primitives::Address;
 use anyhow::Error;
 use std::str::FromStr;
@@ -17,6 +18,7 @@ pub struct Config {
     pub preconfer_address: Option<Address>,
     pub web3signer_l1_url: Option<String>,
     pub web3signer_l2_url: Option<String>,
+    pub web3signer_tls: Option<SignerTls>,
     pub catalyst_node_ecdsa_private_key: Option<String>,
     // L1
     pub l1_rpc_urls: Vec<String>,
@@ -123,6 +125,62 @@ fn get_env_with_deprecation(new_key: &str, deprecated_key: &str) -> Option<Strin
     }
 }
 
+const CATALYST_NODE_ECDSA_PRIVATE_KEY: &str = "CATALYST_NODE_ECDSA_PRIVATE_KEY";
+const PRECONFER_ADDRESS: &str = "PRECONFER_ADDRESS";
+const WEB3SIGNER_L1_URL: &str = "WEB3SIGNER_L1_URL";
+const WEB3SIGNER_L2_URL: &str = "WEB3SIGNER_L2_URL";
+const WEB3SIGNER_TLS_CA_FILE_PATH: &str = "WEB3SIGNER_TLS_CA_FILE_PATH";
+const WEB3SIGNER_TLS_CERT_FILE_PATH: &str = "WEB3SIGNER_TLS_CERT_FILE_PATH";
+const WEB3SIGNER_TLS_KEY_FILE_PATH: &str = "WEB3SIGNER_TLS_KEY_FILE_PATH";
+
+/// The TLS files for both Web3Signer URLs: all three paths, or none.
+fn web3signer_tls(
+    ca_file: Option<String>,
+    cert_file: Option<String>,
+    key_file: Option<String>,
+) -> Result<Option<SignerTls>, Error> {
+    match (ca_file, cert_file, key_file) {
+        (Some(ca_file), Some(cert_file), Some(key_file)) => Ok(Some(SignerTls {
+            ca_file: ca_file.into(),
+            cert_file: cert_file.into(),
+            key_file: key_file.into(),
+        })),
+        (None, None, None) => Ok(None),
+        _ => Err(anyhow::anyhow!(
+            "Set all or none of {WEB3SIGNER_TLS_CA_FILE_PATH}, {WEB3SIGNER_TLS_CERT_FILE_PATH} and {WEB3SIGNER_TLS_KEY_FILE_PATH}"
+        )),
+    }
+}
+
+/// Exactly one signer must be configured: the local private key, or the Web3Signer URLs for L1
+/// and L2 together with the preconfer address. The TLS files, which op-signer needs, go only
+/// with the Web3Signer URLs.
+fn check_signer_settings(
+    catalyst_node_ecdsa_private_key: Option<&str>,
+    preconfer_address: Option<Address>,
+    web3signer_l1_url: Option<&str>,
+    web3signer_l2_url: Option<&str>,
+    web3signer_tls: Option<&SignerTls>,
+) -> Result<(), Error> {
+    let required_remote_settings = [
+        preconfer_address.is_some(),
+        web3signer_l1_url.is_some(),
+        web3signer_l2_url.is_some(),
+    ];
+    if catalyst_node_ecdsa_private_key.is_none() {
+        if required_remote_settings.contains(&false) {
+            return Err(anyhow::anyhow!(
+                "When {CATALYST_NODE_ECDSA_PRIVATE_KEY} is not set, {WEB3SIGNER_L1_URL}, {WEB3SIGNER_L2_URL} and {PRECONFER_ADDRESS} must be set"
+            ));
+        }
+    } else if required_remote_settings.contains(&true) || web3signer_tls.is_some() {
+        return Err(anyhow::anyhow!(
+            "When {CATALYST_NODE_ECDSA_PRIVATE_KEY} is set, {WEB3SIGNER_L1_URL}, {WEB3SIGNER_L2_URL}, {PRECONFER_ADDRESS} and the {WEB3SIGNER_TLS_CA_FILE_PATH}, {WEB3SIGNER_TLS_CERT_FILE_PATH} and {WEB3SIGNER_TLS_KEY_FILE_PATH} files must not be set"
+        ));
+    }
+    Ok(())
+}
+
 fn resolve_l2_ws_rpc_url(
     l2_rpc_url: &str,
     configured_l2_ws_rpc_url: Option<String>,
@@ -159,37 +217,27 @@ impl Config {
 
         let default_empty_address = "0x0000000000000000000000000000000000000000".to_string();
 
-        const CATALYST_NODE_ECDSA_PRIVATE_KEY: &str = "CATALYST_NODE_ECDSA_PRIVATE_KEY";
         let catalyst_node_ecdsa_private_key = std::env::var(CATALYST_NODE_ECDSA_PRIVATE_KEY).ok();
-        const PRECONFER_ADDRESS: &str = "PRECONFER_ADDRESS";
         let preconfer_address = std::env::var(PRECONFER_ADDRESS)
             .ok()
             .map(|s| {
                 Address::from_str(&s).map_err(|e| address_parse_error(PRECONFER_ADDRESS, e, &s))
             })
             .transpose()?;
-        const WEB3SIGNER_L1_URL: &str = "WEB3SIGNER_L1_URL";
         let web3signer_l1_url = std::env::var(WEB3SIGNER_L1_URL).ok();
-        const WEB3SIGNER_L2_URL: &str = "WEB3SIGNER_L2_URL";
         let web3signer_l2_url = std::env::var(WEB3SIGNER_L2_URL).ok();
-
-        if catalyst_node_ecdsa_private_key.is_none() {
-            if web3signer_l1_url.is_none()
-                || web3signer_l2_url.is_none()
-                || preconfer_address.is_none()
-            {
-                return Err(anyhow::anyhow!(
-                    "When {CATALYST_NODE_ECDSA_PRIVATE_KEY} is not set, {WEB3SIGNER_L1_URL}, {WEB3SIGNER_L2_URL} and {PRECONFER_ADDRESS} must be set"
-                ));
-            }
-        } else if web3signer_l1_url.is_some()
-            || web3signer_l2_url.is_some()
-            || preconfer_address.is_some()
-        {
-            return Err(anyhow::anyhow!(
-                "When {CATALYST_NODE_ECDSA_PRIVATE_KEY} is set, {WEB3SIGNER_L1_URL}, {WEB3SIGNER_L2_URL} and {PRECONFER_ADDRESS} must not be set"
-            ));
-        }
+        let web3signer_tls = web3signer_tls(
+            std::env::var(WEB3SIGNER_TLS_CA_FILE_PATH).ok(),
+            std::env::var(WEB3SIGNER_TLS_CERT_FILE_PATH).ok(),
+            std::env::var(WEB3SIGNER_TLS_KEY_FILE_PATH).ok(),
+        )?;
+        check_signer_settings(
+            catalyst_node_ecdsa_private_key.as_deref(),
+            preconfer_address,
+            web3signer_l1_url.as_deref(),
+            web3signer_l2_url.as_deref(),
+            web3signer_tls.as_ref(),
+        )?;
 
         let l1_beacon_url = {
             let mut url = std::env::var("L1_BEACON_URL").unwrap_or_else(|_| {
@@ -566,6 +614,7 @@ impl Config {
             blob_indexer_url: std::env::var("BLOB_INDEXER_URL").ok(),
             web3signer_l1_url,
             web3signer_l2_url,
+            web3signer_tls,
             l1_slot_duration_sec,
             l1_slots_per_epoch,
             preconf_heartbeat_ms,
@@ -624,6 +673,7 @@ Consensus layer timeout: {}ms,
 Blob Indexer URL: {},
 Web3signer L1 URL: {},
 Web3signer L2 URL: {},
+Web3signer TLS files: {},
 L1 slot duration: {}s
 L1 slots per epoch: {}
 L2 slot duration (heart beat): {}
@@ -688,6 +738,15 @@ internal server port: {}
             config.blob_indexer_url.as_deref().unwrap_or("not set"),
             config.web3signer_l1_url.as_deref().unwrap_or("not set"),
             config.web3signer_l2_url.as_deref().unwrap_or("not set"),
+            config
+                .web3signer_tls
+                .as_ref()
+                .map_or("not set".to_string(), |tls| format!(
+                    "CA {}, cert {}, key {}",
+                    tls.ca_file.display(),
+                    tls.cert_file.display(),
+                    tls.key_file.display()
+                )),
             config.l1_slot_duration_sec,
             config.l1_slots_per_epoch,
             config.preconf_heartbeat_ms,
@@ -737,7 +796,67 @@ internal server port: {}
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_l2_ws_rpc_url;
+    use super::{check_signer_settings, resolve_l2_ws_rpc_url, web3signer_tls};
+    use crate::signer::web3signer::SignerTls;
+    use alloy::primitives::Address;
+
+    const KEY: Option<&str> = Some("0x01");
+    const ADDRESS: Option<Address> = Some(Address::repeat_byte(1));
+    const L1_URL: Option<&str> = Some("https://l1-signer.example");
+    const L2_URL: Option<&str> = Some("https://l2-signer.example");
+
+    fn tls() -> SignerTls {
+        SignerTls {
+            ca_file: "ca.pem".into(),
+            cert_file: "client.pem".into(),
+            key_file: "client.key".into(),
+        }
+    }
+
+    #[test]
+    fn signer_settings_accept_local_key_alone() {
+        assert!(check_signer_settings(KEY, None, None, None, None).is_ok());
+    }
+
+    #[test]
+    fn signer_settings_accept_complete_remote_signer_alone() {
+        assert!(check_signer_settings(None, ADDRESS, L1_URL, L2_URL, Some(&tls())).is_ok());
+    }
+
+    #[test]
+    fn signer_settings_accept_remote_signer_without_tls_files() {
+        assert!(check_signer_settings(None, ADDRESS, L1_URL, L2_URL, None).is_ok());
+    }
+
+    #[test]
+    fn signer_settings_reject_local_key_and_remote_signer() {
+        let tls = tls();
+        assert!(check_signer_settings(KEY, ADDRESS, L1_URL, L2_URL, Some(&tls)).is_err());
+        assert!(check_signer_settings(KEY, None, L1_URL, None, None).is_err());
+        assert!(check_signer_settings(KEY, None, None, None, Some(&tls)).is_err());
+    }
+
+    #[test]
+    fn signer_settings_reject_no_signer() {
+        assert!(check_signer_settings(None, None, None, None, None).is_err());
+    }
+
+    #[test]
+    fn signer_settings_reject_partial_remote_signer() {
+        let tls = tls();
+        assert!(check_signer_settings(None, ADDRESS, L1_URL, None, None).is_err());
+        assert!(check_signer_settings(None, ADDRESS, L1_URL, None, Some(&tls)).is_err());
+        assert!(check_signer_settings(None, None, L1_URL, L2_URL, Some(&tls)).is_err());
+    }
+
+    #[test]
+    fn web3signer_tls_takes_all_three_files_or_none() {
+        let path = || Some("file.pem".to_string());
+        assert!(web3signer_tls(path(), path(), path()).unwrap().is_some());
+        assert!(web3signer_tls(None, None, None).unwrap().is_none());
+        assert!(web3signer_tls(path(), path(), None).is_err());
+        assert!(web3signer_tls(None, path(), None).is_err());
+    }
 
     #[test]
     fn explicit_l2_ws_rpc_url_is_used_with_http_rpc() {

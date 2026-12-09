@@ -1,8 +1,11 @@
 use crate::l1::{config::EthereumL1Config, tools, transaction_error::TransactionError};
-use crate::{metrics::Metrics, shared::alloy_tools, signer::Signer};
+use crate::{metrics::Metrics, shared::alloy_tools};
 use alloy::{
     consensus::TxType,
-    network::{Network, ReceiptResponse, TransactionBuilder, TransactionBuilder4844},
+    eips::Encodable2718,
+    network::{
+        EthereumWallet, Network, ReceiptResponse, TransactionBuilder, TransactionBuilder4844,
+    },
     primitives::{B256, FixedBytes},
     providers::{
         DynProvider, PendingTransactionBuilder, PendingTransactionError, Provider, RootProvider,
@@ -50,7 +53,7 @@ pub struct TransactionMonitorConfig {
     max_attempts_to_wait_tx: u64,
     delay_between_tx_attempts: Duration,
     execution_rpc_urls: Vec<String>,
-    signer: Arc<Signer>,
+    wallet: EthereumWallet,
 }
 
 pub struct TransactionMonitorThread {
@@ -95,7 +98,7 @@ impl TransactionMonitor {
                     config.delay_between_tx_attempts_sec,
                 ),
                 execution_rpc_urls: config.execution_rpc_urls.clone(),
-                signer: config.signer.clone(),
+                wallet: config.signer.wallet()?,
             },
             join_handle: Mutex::new(None),
             error_notification_channel,
@@ -473,14 +476,25 @@ impl TransactionMonitorThread {
         None
     }
 
+    /// Signs once and sends the same bytes to every node. A remote signer may return a
+    /// different valid signature, and so a different hash, each time it signs.
     async fn send_transaction(
         &self,
         tx: TransactionRequest,
         sending_attempt: u64,
     ) -> Option<PendingTransactionBuilder<alloy::network::Ethereum>> {
-        match self.provider.send_transaction(tx.clone()).await {
+        let signed = match tx.build(&self.config.wallet).await {
+            Ok(signed) => signed.encoded_2718(),
+            Err(e) => {
+                self.handle_rpc_error(RpcError::local_usage(e), sending_attempt)
+                    .await;
+                return None;
+            }
+        };
+        match self.provider.send_raw_transaction(&signed).await {
             Ok(pending_tx) => {
-                self.propagate_transaction_to_other_backup_nodes(tx).await;
+                self.propagate_transaction_to_other_backup_nodes(&signed)
+                    .await;
                 Some(pending_tx)
             }
             Err(e) => {
@@ -491,13 +505,13 @@ impl TransactionMonitorThread {
     }
 
     /// Recreates each backup node every time to avoid connection issues
-    async fn propagate_transaction_to_other_backup_nodes(&self, tx: TransactionRequest) {
+    async fn propagate_transaction_to_other_backup_nodes(&self, signed: &[u8]) {
         // Skip the first RPC URL since it is the main one
         for url in self.config.execution_rpc_urls.iter().skip(1) {
-            let provider = alloy_tools::construct_alloy_provider(&self.config.signer, url).await;
+            let provider = alloy_tools::create_alloy_provider_without_wallet(url).await;
             match provider {
                 Ok(provider) => {
-                    let tx = provider.send_transaction(tx.clone()).await;
+                    let tx = provider.send_raw_transaction(signed).await;
                     if let Err(e) = tx {
                         if e.to_string().contains("AlreadyKnown")
                             || e.to_string().to_lowercase().contains("already known")
@@ -654,5 +668,167 @@ impl TransactionMonitorThread {
             tx.gas,
             tx.nonce,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TransactionMonitor;
+    use crate::{
+        l1::config::EthereumL1Config,
+        metrics::Metrics,
+        shared::alloy_tools::construct_alloy_provider,
+        signer::{
+            create_signer,
+            tls_fake::{Behavior, FakeSigner, test_address},
+        },
+    };
+    use alloy::{
+        consensus::TxEnvelope,
+        eips::Decodable2718,
+        network::TransactionBuilder,
+        primitives::{Address, B256, Bytes},
+        rpc::types::TransactionRequest,
+    };
+    use serde_json::{Value, json};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    };
+    use std::time::Duration;
+
+    const PRIMARY: usize = 0;
+    const BACKUP: usize = 1;
+
+    /// The raw transactions that the L1 nodes received, with the node that received each.
+    type Sent = Arc<Mutex<Vec<(usize, Bytes)>>>;
+
+    fn hash_of(raw: &Bytes) -> B256 {
+        *TxEnvelope::decode_2718_exact(raw).unwrap().tx_hash()
+    }
+
+    fn receipt(hash: B256) -> Value {
+        json!({
+            "transactionHash": hash,
+            "transactionIndex": "0x0",
+            "blockHash": B256::repeat_byte(9),
+            "blockNumber": "0x7",
+            "from": test_address(),
+            "to": Address::repeat_byte(0xbb),
+            "gasUsed": "0x5208",
+            "cumulativeGasUsed": "0x5208",
+            "effectiveGasPrice": "0x2",
+            "status": "0x1",
+            "type": "0x2",
+            "logs": [],
+            "logsBloom": format!("0x{}", "00".repeat(256)),
+        })
+    }
+
+    /// An L1 node of a chain that mines the transactions that the backup node received.
+    async fn start_node(node: usize, sent: Sent) -> (mockito::ServerGuard, mockito::Mock) {
+        let block = AtomicU64::new(1);
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/")
+            .with_header("content-type", "application/json")
+            .with_body_from_request(move |request| {
+                let body: Value = serde_json::from_slice(request.body().unwrap()).unwrap();
+                let param = body["params"][0].clone();
+                let mut sent = sent.lock().unwrap();
+                let result = match body["method"].as_str().unwrap() {
+                    "eth_blockNumber" => {
+                        json!(format!("{:#x}", block.fetch_add(1, Ordering::SeqCst)))
+                    }
+                    "eth_sendRawTransaction" => {
+                        let raw: Bytes = serde_json::from_value(param).unwrap();
+                        let hash = hash_of(&raw);
+                        sent.push((node, raw));
+                        json!(hash)
+                    }
+                    "eth_getTransactionReceipt" => {
+                        let hash: B256 = serde_json::from_value(param).unwrap();
+                        let mined = sent
+                            .iter()
+                            .any(|(node, raw)| *node == BACKUP && hash_of(raw) == hash);
+                        if mined { receipt(hash) } else { Value::Null }
+                    }
+                    _ => Value::Null,
+                };
+                serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": body["id"], "result": result}))
+                    .unwrap()
+            })
+            .create_async()
+            .await;
+        (server, mock)
+    }
+
+    /// A remote signer whose signatures differ on every call gets one request per fee version, and
+    /// every L1 node receives the transaction it signed, so the monitor watches the hash that the
+    /// chain mines whichever node it came through.
+    #[tokio::test]
+    async fn every_node_receives_the_one_signed_transaction() {
+        let remote = FakeSigner::start_web3signer(Behavior::Randomized).await;
+        let signer = create_signer(Some(remote.url.clone()), None, None, Some(test_address()))
+            .await
+            .unwrap();
+        let sent = Sent::default();
+        let (primary, _primary_mock) = start_node(PRIMARY, sent.clone()).await;
+        let (backup, _backup_mock) = start_node(BACKUP, sent.clone()).await;
+        let config = EthereumL1Config {
+            execution_rpc_urls: vec![primary.url(), backup.url()],
+            consensus_rpc_url: String::new(),
+            consensus_rpc_timeout: Duration::from_secs(1),
+            blob_indexer_url: None,
+            min_priority_fee_per_gas_wei: 1,
+            tx_fees_increase_percentage: 0,
+            slot_duration_sec: 12,
+            slots_per_epoch: 32,
+            preconf_heartbeat_ms: 2000,
+            max_attempts_to_send_tx: 1,
+            max_attempts_to_wait_tx: 1,
+            delay_between_tx_attempts_sec: 1,
+            signer: signer.clone(),
+            preconfer_address: Some(test_address()),
+            extra_gas_percentage: 0,
+        };
+        let provider = construct_alloy_provider(&signer, &primary.url())
+            .await
+            .unwrap();
+        let (errors_sender, mut errors) = tokio::sync::mpsc::channel(8);
+        let monitor = TransactionMonitor::new(
+            provider,
+            &config,
+            errors_sender,
+            Arc::new(Metrics::new()),
+            1,
+        )
+        .await
+        .unwrap();
+        let tx = TransactionRequest::default()
+            .with_from(test_address())
+            .with_to(Address::repeat_byte(0xbb))
+            .with_gas_limit(40_000)
+            .with_max_fee_per_gas(100)
+            .with_max_priority_fee_per_gas(2)
+            .with_input(Bytes::from_static(&[0x12, 0x34]));
+
+        let handles = monitor.monitor_new_transaction(tx, 6).await.unwrap();
+        let watched = handles.tx_hash_receiver.await.unwrap();
+        let confirmed = handles.tx_result_receiver.await.unwrap();
+
+        let sent = sent.lock().unwrap().clone();
+        let nodes: Vec<usize> = sent.iter().map(|(node, _)| *node).collect();
+        assert_eq!(nodes, vec![PRIMARY, BACKUP]);
+        assert_eq!(sent[0].1, sent[1].1);
+        assert_eq!(watched, hash_of(&sent[0].1));
+        assert!(confirmed);
+        assert!(errors.try_recv().is_err());
+        let signatures = remote
+            .seen()
+            .iter()
+            .filter(|seen| seen.body["method"] == "eth_signTransaction")
+            .count();
+        assert_eq!(signatures, 1);
     }
 }

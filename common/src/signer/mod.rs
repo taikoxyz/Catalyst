@@ -1,16 +1,19 @@
+#[cfg(test)]
+pub(crate) mod tls_fake;
 pub mod web3signer;
 
+use alloy::network::{EthereumWallet, TxSigner};
 use alloy::primitives::Address;
 use alloy::signers::local::PrivateKeySigner;
 use anyhow::Error;
 use std::str::FromStr;
 use std::sync::Arc;
 use tokio::time::Duration;
-use web3signer::Web3Signer;
+use web3signer::{SignerTls, Web3Signer};
 
 #[derive(Debug)]
 pub enum Signer {
-    Web3signer(Arc<Web3Signer>, Address),
+    Web3signer(Arc<Web3Signer>),
     PrivateKey(String, Address),
 }
 
@@ -18,29 +21,45 @@ const SIGNER_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub async fn create_signer(
     web3signer_url: Option<String>,
+    web3signer_tls: Option<SignerTls>,
     catalyst_node_ecdsa_private_key: Option<String>,
     preconfer_address: Option<Address>,
 ) -> Result<Arc<Signer>, Error> {
-    Ok(Arc::new(if let Some(web3signer_url) = web3signer_url {
-        let address =
-            preconfer_address.expect("preconfer address is required for web3signer usage");
-        Signer::Web3signer(
-            Arc::new(Web3Signer::new(&web3signer_url, SIGNER_TIMEOUT, &address.to_string()).await?),
-            address,
-        )
-    } else if let Some(catalyst_node_ecdsa_private_key) = catalyst_node_ecdsa_private_key {
-        let signer = PrivateKeySigner::from_str(catalyst_node_ecdsa_private_key.as_str())?;
-        Signer::PrivateKey(catalyst_node_ecdsa_private_key, signer.address())
-    } else {
-        panic!("No signer provided");
-    }))
+    let signer = match (
+        web3signer_url,
+        web3signer_tls,
+        catalyst_node_ecdsa_private_key,
+        preconfer_address,
+    ) {
+        (Some(web3signer_url), tls, None, Some(address)) => Signer::Web3signer(Arc::new(
+            Web3Signer::new(&web3signer_url, tls, SIGNER_TIMEOUT, address).await?,
+        )),
+        (None, None, Some(private_key), None) => {
+            let address = PrivateKeySigner::from_str(&private_key)?.address();
+            Signer::PrivateKey(private_key, address)
+        }
+        _ => {
+            return Err(anyhow::anyhow!(
+                "Set either a private key, or a Web3Signer URL and the preconfer address"
+            ));
+        }
+    };
+    Ok(Arc::new(signer))
 }
 
 impl Signer {
     pub fn get_address(&self) -> Address {
         match self {
-            Signer::Web3signer(_, address) => *address,
+            Signer::Web3signer(web3signer) => web3signer.address(),
             Signer::PrivateKey(_, address) => *address,
         }
+    }
+
+    /// Wallet that signs transactions as [`Self::get_address`].
+    pub fn wallet(&self) -> Result<EthereumWallet, Error> {
+        Ok(match self {
+            Signer::Web3signer(web3signer) => EthereumWallet::new(web3signer.clone()),
+            Signer::PrivateKey(private_key, _) => PrivateKeySigner::from_str(private_key)?.into(),
+        })
     }
 }

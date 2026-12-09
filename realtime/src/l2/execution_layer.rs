@@ -10,6 +10,7 @@ use alloy::{
         SignableTransaction, Transaction as AnchorTransaction, TxEnvelope, transaction::Recovered,
     },
     eips::{BlockId, BlockNumberOrTag},
+    network::TxSigner,
     primitives::{Address, B256, Bytes, FixedBytes},
     providers::{DynProvider, Provider, ext::DebugApi},
     rpc::types::{
@@ -19,7 +20,7 @@ use alloy::{
             GethDebugTracingCallOptions, GethDebugTracingOptions,
         },
     },
-    signers::{Signature, Signer as AlloySigner},
+    signers::Signature,
     sol_types::SolEvent,
 };
 use anyhow::Error;
@@ -219,9 +220,6 @@ impl L2BridgeHandlerOps for L2ExecutionLayer {
         message: Message,
         base_fee: u64,
     ) -> Result<Transaction, Error> {
-        use alloy::signers::local::PrivateKeySigner;
-        use std::str::FromStr;
-
         debug!("Constructing bridge call transaction for L2 call");
 
         let signer_address = self.l2_call_signer.get_address();
@@ -246,22 +244,17 @@ impl L2BridgeHandlerOps for L2ExecutionLayer {
             .build_typed_tx()
             .map_err(|_| anyhow::anyhow!("L2 Call Tx: Failed to build typed transaction"))?;
 
-        let tx_eip1559 = typed_tx
+        let mut tx_eip1559 = typed_tx
             .eip1559()
             .ok_or_else(|| anyhow::anyhow!("L2 Call Tx: Failed to extract EIP-1559 transaction"))?
             .clone();
 
-        let signature = match self.l2_call_signer.as_ref() {
-            Signer::Web3signer(web3signer, address) => {
-                let signature_bytes = web3signer.sign_transaction(&tx_eip1559, *address).await?;
-                Signature::try_from(signature_bytes.as_slice())
-                    .map_err(|e| anyhow::anyhow!("Failed to parse signature: {}", e))?
-            }
-            Signer::PrivateKey(private_key, _) => {
-                let signer = PrivateKeySigner::from_str(private_key.as_str())?;
-                AlloySigner::sign_hash(&signer, &tx_eip1559.signature_hash()).await?
-            }
-        };
+        let signature = self
+            .l2_call_signer
+            .wallet()?
+            .default_signer()
+            .sign_transaction(&mut tx_eip1559)
+            .await?;
 
         let sig_tx = tx_eip1559.into_signed(signature);
         let tx_envelope = TxEnvelope::from(sig_tx);
