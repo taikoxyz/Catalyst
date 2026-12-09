@@ -6,7 +6,10 @@ All notable changes to Catalyst are documented here, organized by release versio
 
 ### Features
 - Add `L2_WS_RPC_URL` to split WebSocket subscriptions from ordinary L2 execution RPC requests (#2)
-- Verify Web3Signer responses and add optional ID token auth with `WEB3SIGNER_L1_ID_TOKEN_AUDIENCE` and `WEB3SIGNER_L2_ID_TOKEN_AUDIENCE` (#11)
+- Sign through op-signer v1.7.3 with mTLS, check `health_status` at startup, and verify every signed transaction it returns (#11)
+
+### Config Changes
+- `WEB3SIGNER_L1_URL` and `WEB3SIGNER_L2_URL` now require HTTPS and `WEB3SIGNER_TLS_CA_FILE_PATH`, `WEB3SIGNER_TLS_CERT_FILE_PATH` and `WEB3SIGNER_TLS_KEY_FILE_PATH` (#11)
 
 ---
 

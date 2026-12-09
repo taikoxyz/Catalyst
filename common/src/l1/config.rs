@@ -28,10 +28,11 @@ impl EthereumL1Config {
     pub async fn new(config: &Config) -> Result<Self, Error> {
         let signer = create_signer(
             config.web3signer_l1_url.clone(),
-            config.web3signer_l1_id_token_audience.clone(),
+            config.web3signer_tls.clone(),
             config.catalyst_node_ecdsa_private_key.clone(),
             config.preconfer_address,
-        )?;
+        )
+        .await?;
 
         Ok(Self {
             execution_rpc_urls: config.l1_rpc_urls.clone(),

@@ -1,4 +1,3 @@
-use super::id_token::IdTokenSource;
 use crate::utils::retry::backoff_retry_with_timeout;
 use alloy::{
     consensus::{
@@ -12,20 +11,76 @@ use alloy::{
 };
 use anyhow::Error;
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 use tracing::info;
 
+/// PEM files for mutual TLS with the remote signer: the CA that the signer's server certificate
+/// must chain to, and the client certificate and key that identify this node to the signer.
+#[derive(Debug, Clone)]
+pub struct SignerTls {
+    pub ca_file: PathBuf,
+    pub cert_file: PathBuf,
+    pub key_file: PathBuf,
+}
+
+impl SignerTls {
+    fn read(&self) -> Result<TlsPem, Error> {
+        let read = |path: &PathBuf| {
+            std::fs::read(path)
+                .map_err(|e| anyhow::anyhow!("Web3Signer: failed to read {}: {e}", path.display()))
+        };
+        Ok(TlsPem {
+            ca: read(&self.ca_file)?,
+            cert: read(&self.cert_file)?,
+            key: read(&self.key_file)?,
+        })
+    }
+}
+
+/// Contents of the [`SignerTls`] files.
+#[derive(PartialEq)]
+struct TlsPem {
+    ca: Vec<u8>,
+    cert: Vec<u8>,
+    key: Vec<u8>,
+}
+
+/// Leaves out the contents, which include the private key.
+impl std::fmt::Debug for TlsPem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TlsPem")
+    }
+}
+
+impl TlsPem {
+    /// HTTPS client that trusts only the CA and presents the client certificate.
+    fn client(&self) -> Result<reqwest::Client, Error> {
+        let roots = reqwest::Certificate::from_pem_bundle(&self.ca)?;
+        let identity = reqwest::Identity::from_pem(
+            &[self.cert.as_slice(), b"\n", self.key.as_slice()].concat(),
+        )?;
+        Ok(reqwest::Client::builder()
+            .https_only(true)
+            .tls_certs_only(roots)
+            .identity(identity)
+            .build()?)
+    }
+}
+
 /// Signs transactions for one configured address through a JSON-RPC signer that implements
-/// `eth_signTransaction`, such as Web3Signer.
+/// `eth_signTransaction` and `health_status` behind mutual TLS, such as op-signer.
 #[derive(Debug)]
 pub struct Web3Signer {
     url: reqwest::Url,
     address: Address,
     timeout: Duration,
-    http: reqwest::Client,
-    id_token: Option<IdTokenSource>,
+    tls: SignerTls,
+    /// The TLS files as last read, and the client built from them.
+    current: Mutex<(TlsPem, reqwest::Client)>,
 }
 
 /// `eth_signTransaction` parameters with geth `TransactionArgs` field names. Blobs, KZG
@@ -92,39 +147,76 @@ impl TransactionArgs {
 }
 
 #[derive(Deserialize)]
-struct JsonRpcResponse {
-    result: Option<Bytes>,
+struct JsonRpcResponse<T> {
+    result: Option<T>,
     error: Option<Value>,
 }
 
 impl Web3Signer {
-    /// With `id_token_audience` set, each request carries a Google ID token for that audience
-    /// from the GCE metadata server.
-    pub fn new(
+    /// Calls `health_status` once, so a wrong URL, CA or client certificate fails here rather
+    /// than at the first signature.
+    pub async fn new(
         url: &str,
+        tls: SignerTls,
         timeout: Duration,
         address: Address,
-        id_token_audience: Option<String>,
     ) -> Result<Self, Error> {
-        info!(
-            "Web3Signer: signing as {} through {}, ID token auth: {}",
-            address,
-            url,
-            id_token_audience.is_some()
-        );
         let url = reqwest::Url::parse(url)
             .map_err(|e| anyhow::anyhow!("Web3Signer: invalid URL {url}: {e}"))?;
-        let http = reqwest::Client::builder().timeout(timeout).build()?;
-        let id_token = id_token_audience
-            .map(|audience| IdTokenSource::new(http.clone(), &audience))
-            .transpose()?;
-        Ok(Self {
+        let pem = tls.read()?;
+        let client = pem.client()?;
+        let signer = Self {
             url,
             address,
             timeout,
-            http,
-            id_token,
-        })
+            tls,
+            current: Mutex::new((pem, client)),
+        };
+        tokio::time::timeout(timeout, signer.call::<Value>("health_status", &json!([])))
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("Web3Signer: health_status got no response within {timeout:?}")
+            })?
+            .map_err(|e| anyhow::anyhow!("Web3Signer: health_status failed: {e:#}"))?;
+        info!("Web3Signer: signing as {address} through {}", signer.url);
+        Ok(signer)
+    }
+
+    /// Client for the TLS files now on disk. It is rebuilt only when their contents change, so
+    /// open connections are reused and every new handshake presents the current certificate.
+    fn client(&self) -> Result<reqwest::Client, Error> {
+        let pem = self.tls.read()?;
+        let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+        if current.0 != pem {
+            let client = pem.client()?;
+            *current = (pem, client);
+            info!("Web3Signer: TLS files changed, new connections use them");
+        }
+        Ok(current.1.clone())
+    }
+
+    /// One JSON-RPC request, with no retry and no deadline.
+    async fn call<T: DeserializeOwned>(&self, method: &str, params: &Value) -> Result<T, Error> {
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params,
+        });
+        let response: JsonRpcResponse<T> = self
+            .client()?
+            .post(self.url.clone())
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        match (response.result, response.error) {
+            (Some(result), None) => Ok(result),
+            (_, Some(error)) => Err(anyhow::anyhow!("JSON-RPC error: {error}")),
+            (None, None) => Err(anyhow::anyhow!("JSON-RPC response has no result")),
+        }
     }
 
     /// Signs remotely, then accepts the result only if it is the requested transaction signed
@@ -149,33 +241,33 @@ impl Web3Signer {
         Ok(*signed.signature())
     }
 
+    /// Retries failed attempts with backoff. The call, retries included, ends within `timeout`.
     async fn eth_sign_transaction(&self, args: &TransactionArgs) -> Result<Bytes, Error> {
-        let body = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "eth_signTransaction",
-            "params": [args],
-        });
-        backoff_retry_with_timeout(
+        let params = json!([args]);
+        let last_error = Mutex::new(String::from("none"));
+        let attempts = backoff_retry_with_timeout(
             || async {
-                let mut request = self.http.post(self.url.clone()).json(&body);
-                if let Some(id_token) = &self.id_token {
-                    request = request.bearer_auth(id_token.token().await?);
-                }
-                let response: JsonRpcResponse =
-                    request.send().await?.error_for_status()?.json().await?;
-                match (response.result, response.error) {
-                    (Some(raw), None) => Ok(raw),
-                    (_, Some(error)) => Err(anyhow::anyhow!("JSON-RPC error: {error}")),
-                    (None, None) => Err(anyhow::anyhow!("JSON-RPC response has no result")),
-                }
+                self.call("eth_signTransaction", &params)
+                    .await
+                    .inspect_err(|e| {
+                        *last_error.lock().unwrap_or_else(PoisonError::into_inner) =
+                            format!("{e:#}")
+                    })
             },
             Duration::from_millis(10),
             Duration::from_secs(1),
             self.timeout,
-        )
-        .await
-        .map_err(|e| anyhow::anyhow!("Web3Signer: eth_signTransaction failed: {e}"))
+        );
+        tokio::time::timeout(self.timeout, attempts)
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "Web3Signer: no signed transaction within {:?}, last error: {}",
+                    self.timeout,
+                    last_error.lock().unwrap_or_else(PoisonError::into_inner)
+                )
+            })?
+            .map_err(|e| anyhow::anyhow!("Web3Signer: eth_signTransaction failed: {e}"))
     }
 }
 
@@ -197,83 +289,49 @@ impl TxSigner<Signature> for Web3Signer {
 
 #[cfg(test)]
 mod tests {
-    use super::super::id_token::tests::{AUDIENCE, fake_id_token, identity_mock};
+    use super::Web3Signer;
+    use crate::signer::tls_fake::{Behavior, FakeSigner, Pki, TEST_KEY, TlsDir};
     use crate::signer::{Signer, create_signer};
     use alloy::{
-        consensus::{
-            SignableTransaction, TxEip1559, TxEip4844, TxEip4844WithSidecar, TxEnvelope,
-            TypedTransaction,
-        },
+        consensus::{TxEip1559, TxEip4844, TxEip4844WithSidecar, TxEnvelope, TypedTransaction},
         eips::{
             Encodable2718,
             eip2930::{AccessList, AccessListItem},
             eip4844::{Blob, BlobTransactionSidecar, Bytes48},
             eip7594::BlobTransactionSidecarVariant,
         },
-        network::{Ethereum, NetworkWallet},
+        network::{Ethereum, NetworkWallet, TxSigner},
         primitives::{Address, B256, Bytes, TxKind, U256, address},
-        rpc::types::TransactionRequest,
-        signers::{SignerSync, local::PrivateKeySigner},
+        signers::local::PrivateKeySigner,
     };
-    use mockito::Matcher;
     use serde_json::{Value, json};
     use std::str::FromStr;
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
-    const TEST_KEY: &str = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
-    const OTHER_KEY: &str = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d";
     const TO: Address = address!("0x1670000000000000000000000000000000010001");
-    /// Set only in the child process of `sends_cached_id_token_from_metadata_server`.
-    const FAKE_SIGNER_URL_ENV: &str = "CATALYST_TEST_FAKE_WEB3SIGNER_URL";
 
     fn test_address() -> Address {
         PrivateKeySigner::from_str(TEST_KEY).unwrap().address()
     }
 
-    #[derive(Clone, Copy)]
-    enum FakeSigner {
-        Honest,
-        OtherKey,
-        ChangedNonce,
+    async fn remote_signer(fake: &FakeSigner, tls: &TlsDir) -> Result<Arc<Signer>, anyhow::Error> {
+        create_signer(
+            Some(fake.url.clone()),
+            Some(tls.files()),
+            None,
+            Some(test_address()),
+        )
+        .await
     }
 
-    /// Rebuilds the transaction from the request's `TransactionArgs` and signs it, the way a
-    /// signing service does.
-    fn fake_sign(request: &mockito::Request, fake: FakeSigner) -> Vec<u8> {
-        let body: Value = serde_json::from_slice(request.body().unwrap()).unwrap();
-        let mut args: TransactionRequest =
-            serde_json::from_value(body["params"][0].clone()).unwrap();
-        let key = match fake {
-            FakeSigner::OtherKey => OTHER_KEY,
-            FakeSigner::Honest | FakeSigner::ChangedNonce => TEST_KEY,
-        };
-        if let FakeSigner::ChangedNonce = fake {
-            args.nonce = args.nonce.map(|nonce| nonce + 1);
-        }
-        let tx = args.build_consensus_tx().unwrap();
-        let signature = PrivateKeySigner::from_str(key)
-            .unwrap()
-            .sign_hash_sync(&tx.signature_hash())
-            .unwrap();
-        let signed = TxEnvelope::from(tx.into_signed(signature));
-        serde_json::to_vec(&json!({
-            "jsonrpc": "2.0",
-            "id": body["id"],
-            "result": Bytes::from(signed.encoded_2718()),
-        }))
-        .unwrap()
-    }
-
-    fn fake_signer(server: &mut mockito::Server, fake: FakeSigner) -> mockito::Mock {
-        server
-            .mock("POST", "/")
-            .with_header("content-type", "application/json")
-            .with_body_from_request(move |request| fake_sign(request, fake))
-    }
-
-    fn remote_signer(url: String, id_token_audience: Option<String>) -> Arc<Signer> {
-        create_signer(Some(url), id_token_audience, None, Some(test_address())).unwrap()
+    /// A fake signer, and a remote signer connected to it with a client certificate.
+    async fn connect(behavior: Behavior) -> (FakeSigner, TlsDir, Arc<Signer>) {
+        let pki = Pki::new();
+        let fake = FakeSigner::start(&pki, behavior).await;
+        let tls = TlsDir::new(&pki, &pki.issue("catalyst"));
+        let signer = remote_signer(&fake, &tls).await.unwrap();
+        (fake, tls, signer)
     }
 
     async fn sign(
@@ -328,28 +386,31 @@ mod tests {
         }
     }
 
-    /// Signs `tx` with the local key and through the fake signer, which only answers a request
-    /// whose `TransactionArgs` equal `expected_args`.
+    /// Signs `tx` with the local key and through the fake signer, and checks the request the
+    /// fake signer received.
     async fn assert_remote_matches_local(tx: TypedTransaction, expected_args: Value) {
-        let mut server = mockito::Server::new_async().await;
-        let mock = fake_signer(&mut server, FakeSigner::Honest)
-            .match_body(Matcher::Json(json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "eth_signTransaction",
-                "params": [expected_args],
-            })))
-            .expect(1)
-            .create_async()
-            .await;
-        let remote = remote_signer(server.url(), None);
-        let local = create_signer(None, None, Some(TEST_KEY.to_string()), None).unwrap();
+        let (fake, _tls, remote) = connect(Behavior::Honest).await;
+        let local = create_signer(None, None, Some(TEST_KEY.to_string()), None)
+            .await
+            .unwrap();
 
         let remote_signed = sign(&remote, tx.clone()).await.unwrap();
         let local_signed = sign(&local, tx).await.unwrap();
 
         assert_eq!(remote_signed.encoded_2718(), local_signed.encoded_2718());
-        mock.assert_async().await;
+        let bodies: Vec<Value> = fake.seen().into_iter().map(|seen| seen.body).collect();
+        assert_eq!(
+            bodies,
+            vec![
+                json!({"jsonrpc": "2.0", "id": 1, "method": "health_status", "params": []}),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "eth_signTransaction",
+                    "params": [expected_args],
+                }),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -387,78 +448,92 @@ mod tests {
         assert_remote_matches_local(eip4844_tx().into(), expected_args).await;
     }
 
-    async fn sign_with(fake: FakeSigner) -> Result<TxEnvelope, alloy::signers::Error> {
-        let mut server = mockito::Server::new_async().await;
-        let _mock = fake_signer(&mut server, fake).create_async().await;
-        sign(&remote_signer(server.url(), None), eip1559_tx().into()).await
+    async fn sign_with(behavior: Behavior) -> Result<TxEnvelope, alloy::signers::Error> {
+        let (_fake, _tls, remote) = connect(behavior).await;
+        sign(&remote, eip1559_tx().into()).await
     }
 
     #[tokio::test]
     async fn rejects_transaction_signed_by_another_key() {
-        assert!(sign_with(FakeSigner::OtherKey).await.is_err());
+        assert!(sign_with(Behavior::OtherKey).await.is_err());
     }
 
     #[tokio::test]
     async fn rejects_signed_transaction_with_changed_fields() {
-        assert!(sign_with(FakeSigner::ChangedNonce).await.is_err());
+        assert!(sign_with(Behavior::ChangedNonce).await.is_err());
     }
 
     #[tokio::test]
-    async fn sends_no_authorization_header_without_audience() {
-        let mut server = mockito::Server::new_async().await;
-        let mock = fake_signer(&mut server, FakeSigner::Honest)
-            .match_header("authorization", Matcher::Missing)
-            .expect(1)
-            .create_async()
-            .await;
+    async fn startup_fails_with_a_client_certificate_from_another_ca() {
+        let pki = Pki::new();
+        let fake = FakeSigner::start(&pki, Behavior::Honest).await;
+        let tls = TlsDir::new(&pki, &Pki::new().issue("catalyst"));
 
-        sign(&remote_signer(server.url(), None), eip1559_tx().into())
-            .await
-            .unwrap();
-        mock.assert_async().await;
+        assert!(remote_signer(&fake, &tls).await.is_err());
+        assert!(fake.seen().is_empty());
     }
 
-    /// `std::env::set_var` is unsafe in edition 2024, so the signing half runs in a child test
-    /// process started with `GCE_METADATA_HOST` pointing at the fake metadata server.
     #[tokio::test]
-    async fn sends_cached_id_token_from_metadata_server() {
-        if let Ok(signer_url) = std::env::var(FAKE_SIGNER_URL_ENV) {
-            let remote = remote_signer(signer_url, Some(AUDIENCE.to_string()));
-            sign(&remote, eip1559_tx().into()).await.unwrap();
-            sign(&remote, eip1559_tx().into()).await.unwrap();
-            return;
-        }
+    async fn startup_fails_without_the_client_certificate() {
+        let pki = Pki::new();
+        let fake = FakeSigner::start(&pki, Behavior::Honest).await;
+        let tls = TlsDir::new(&pki, &pki.issue("catalyst"));
+        std::fs::remove_file(tls.files().cert_file).unwrap();
 
-        let token = fake_id_token(Duration::from_secs(3600));
-        let mut metadata = mockito::Server::new_async().await;
-        let metadata_mock = identity_mock(&mut metadata, &token)
-            .expect(1)
-            .create_async()
-            .await;
-        let mut signer = mockito::Server::new_async().await;
-        let signer_mock = fake_signer(&mut signer, FakeSigner::Honest)
-            .match_header("authorization", format!("Bearer {token}").as_str())
-            .expect(2)
-            .create_async()
-            .await;
+        assert!(remote_signer(&fake, &tls).await.is_err());
+        assert!(fake.seen().is_empty());
+    }
 
-        let (_, module) = module_path!().split_once("::").unwrap();
-        let test_name = format!("{module}::sends_cached_id_token_from_metadata_server");
-        let child = tokio::process::Command::new(std::env::current_exe().unwrap())
-            .args([test_name.as_str(), "--exact", "--nocapture"])
-            .env("GCE_METADATA_HOST", metadata.host_with_port())
-            .env(FAKE_SIGNER_URL_ENV, signer.url())
-            .output()
-            .await
-            .unwrap();
+    #[tokio::test]
+    async fn new_connection_presents_the_client_certificate_replaced_on_disk() {
+        let pki = Pki::new();
+        let fake = FakeSigner::start(&pki, Behavior::Honest).await;
+        let first = pki.issue("catalyst");
+        let tls = TlsDir::new(&pki, &first);
+        let remote = remote_signer(&fake, &tls).await.unwrap();
+        sign(&remote, eip1559_tx().into()).await.unwrap();
 
-        assert!(
-            child.status.success(),
-            "child test failed:\n{}\n{}",
-            String::from_utf8_lossy(&child.stdout),
-            String::from_utf8_lossy(&child.stderr)
+        let second = pki.issue("catalyst");
+        tls.replace_client(&second);
+        sign(&remote, eip1559_tx().into()).await.unwrap();
+
+        let seen: Vec<_> = fake
+            .seen()
+            .into_iter()
+            .map(|seen| {
+                (
+                    seen.body["method"].clone(),
+                    seen.connection,
+                    seen.client_cert,
+                )
+            })
+            .collect();
+        let first_cert = Some(first.cert.der().clone());
+        let second_cert = Some(second.cert.der().clone());
+        assert_eq!(
+            seen,
+            vec![
+                (json!("health_status"), 0, first_cert.clone()),
+                (json!("eth_signTransaction"), 0, first_cert),
+                (json!("eth_signTransaction"), 1, second_cert),
+            ]
         );
-        metadata_mock.assert_async().await;
-        signer_mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn signing_fails_within_the_deadline_when_the_signer_never_answers() {
+        let pki = Pki::new();
+        let fake = FakeSigner::start(&pki, Behavior::NeverAnswersSigning).await;
+        let tls = TlsDir::new(&pki, &pki.issue("catalyst"));
+        let timeout = Duration::from_millis(500);
+        let remote = Web3Signer::new(&fake.url, tls.files(), timeout, test_address())
+            .await
+            .unwrap();
+
+        let started = Instant::now();
+        let result = remote.sign_transaction(&mut eip1559_tx()).await;
+
+        assert!(result.is_err());
+        assert!(started.elapsed() < timeout + Duration::from_millis(250));
     }
 }
