@@ -6,6 +6,7 @@ All notable changes to Catalyst are documented here, organized by release versio
 
 ### Features
 - Add `L2_WS_RPC_URL` to split WebSocket subscriptions from ordinary L2 execution RPC requests (#2)
+- Verify Web3Signer responses and add optional ID token auth with `WEB3SIGNER_L1_ID_TOKEN_AUDIENCE` and `WEB3SIGNER_L2_ID_TOKEN_AUDIENCE` (#11)
 
 ---
 
