@@ -17,11 +17,34 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "warn" # core2@0.4.0 is yanked with no upgrade path (transitive via kona); revisit when kona updates libp2p
 ignore = [
     "RUSTSEC-2024-0436", # paste - no longer maintained
-    "RUSTSEC-2023-0071", # https://github.com/NethermindEth/Catalyst/issues/735
     "RUSTSEC-2025-0141", # unmaintained advisory detected, used by alethia-reth
     "RUSTSEC-2026-0118", # hickory-proto NSEC3 OOM; no safe upgrade, transitive via kona → libp2p-dns
     "RUSTSEC-2026-0119", # hickory-proto O(n²) CPU; no safe upgrade, transitive via kona → libp2p-dns
     "RUSTSEC-2026-0173", # `proc-macro-error2` crate is no longer maintained; no safe upgrade
+    # hickory 0.25 → 0.26 and libp2p-gossipsub 0.49 → 0.50.1 need libp2p 0.57. libp2p 0.56 is pinned by kona
+    # (kona-disc/-gossip/-peers) and taiko-mono preconfirmation-net; revisit when both move to libp2p 0.57.
+    # The DNSSEC entries cover code this build does not compile (no hickory `dnssec-*` feature is enabled).
+    "RUSTSEC-2026-0487", # hickory-proto SVCB `alpn` parse panic; fixed in 0.26.2, transitive via kona → libp2p-dns
+    "RUSTSEC-2026-0489", # hickory-proto SVCB quote parse panic; fixed in 0.26.2, transitive via kona → libp2p-dns
+    "RUSTSEC-2026-0490", # hickory-proto zone file lexer panic; fixed in 0.26.2, transitive via kona → libp2p-dns
+    "RUSTSEC-2026-0491", # hickory-proto header record-count amplification; fixed in 0.26.2, via kona → libp2p-dns
+    "RUSTSEC-2026-0504", # hickory-proto DNSSEC NSEC3 comparison; 0.26 unaffected, transitive via kona → libp2p-dns
+    "RUSTSEC-2026-0505", # hickory-proto DNSSEC NSEC3 owner check; 0.26 unaffected, transitive via kona → libp2p-dns
+    "RUSTSEC-2026-0511", # hickory-proto DNSSEC empty non-terminal; 0.26 unaffected, transitive via kona → libp2p-dns
+    "RUSTSEC-2026-0512", # hickory-proto DNSSEC unrelated RRset; 0.26 unaffected, transitive via kona → libp2p-dns
+    "RUSTSEC-2026-0530", # hickory-proto DNSSEC parent-side NSEC; 0.26 unaffected, transitive via kona → libp2p-dns
+    "RUSTSEC-2026-0531", # hickory-proto DNSSEC child-side NSEC; 0.26 unaffected, transitive via kona → libp2p-dns
+    "RUSTSEC-2026-0532", # hickory-proto DNSSEC parent-side NSEC3; 0.26 unaffected, transitive via kona → libp2p-dns
+    "RUSTSEC-2026-0549", # hickory-proto DNSSEC NSEC3 NODATA; 0.26 unaffected, transitive via kona → libp2p-dns
+    "RUSTSEC-2026-0550", # hickory-proto DNSSEC unsigned NSEC; 0.26 unaffected, transitive via kona → libp2p-dns
+    "RUSTSEC-2026-0551", # hickory-proto DNSSEC record class; 0.26 unaffected, transitive via kona → libp2p-dns
+    "RUSTSEC-2026-0514", # hickory-resolver DNSSEC lookup; fixed in 0.26.2, transitive via kona → libp2p-dns
+    "RUSTSEC-2026-0534", # libp2p-gossipsub PRUNE backoff growth; fixed in 0.50.1, transitive via kona → libp2p 0.56
+    # crypto-bigint 0.5 is pinned by elliptic-curve 0.13, which alloy-signer (k256 0.13) and the workspace use.
+    "RUSTSEC-2026-0387", # crypto-bigint timing; fixed in 0.7.6+; revisit when alloy moves to elliptic-curve 0.14
+    # curve25519-dalek 4 is pinned by ed25519-dalek 2, x25519-dalek 2 and snow 0.9 (enr, libp2p 0.56).
+    "RUSTSEC-2026-0620", # curve25519-dalek AVX-512 scalar mul; fixed in 5.1.0; revisit with libp2p 0.57 / ed25519-dalek 3
+    "RUSTSEC-2026-0543", # chrono unmaintained; no safe upgrade, direct dependency; revisit when migrating to jiff or time
 ]
 
 [licenses]
