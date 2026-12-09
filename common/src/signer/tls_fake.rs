@@ -1,6 +1,7 @@
 //! In-process remote signer for tests. It imitates op-signer, which serves JSON-RPC over mutual
 //! TLS, answers HTTP 401 when the client presents no certificate and has `health_status`, or
-//! Consensys Web3Signer, which serves plain HTTP and has no `health_status`.
+//! Consensys Web3Signer over plain HTTP. The Web3Signer fake has no `health_status`, so a signer
+//! without TLS files must not depend on it.
 
 use super::web3signer::SignerTls;
 use alloy::{

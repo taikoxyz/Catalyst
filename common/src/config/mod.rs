@@ -153,7 +153,8 @@ fn web3signer_tls(
 }
 
 /// Exactly one signer must be configured: the local private key, or the Web3Signer URLs for L1
-/// and L2 together with the preconfer address and the TLS files.
+/// and L2 together with the preconfer address. The TLS files, which op-signer needs, go only
+/// with the Web3Signer URLs.
 fn check_signer_settings(
     catalyst_node_ecdsa_private_key: Option<&str>,
     preconfer_address: Option<Address>,
@@ -161,19 +162,18 @@ fn check_signer_settings(
     web3signer_l2_url: Option<&str>,
     web3signer_tls: Option<&SignerTls>,
 ) -> Result<(), Error> {
-    let remote_settings = [
+    let required_remote_settings = [
         preconfer_address.is_some(),
         web3signer_l1_url.is_some(),
         web3signer_l2_url.is_some(),
-        web3signer_tls.is_some(),
     ];
     if catalyst_node_ecdsa_private_key.is_none() {
-        if remote_settings.contains(&false) {
+        if required_remote_settings.contains(&false) {
             return Err(anyhow::anyhow!(
-                "When {CATALYST_NODE_ECDSA_PRIVATE_KEY} is not set, {WEB3SIGNER_L1_URL}, {WEB3SIGNER_L2_URL}, {PRECONFER_ADDRESS} and the {WEB3SIGNER_TLS_CA_FILE_PATH}, {WEB3SIGNER_TLS_CERT_FILE_PATH} and {WEB3SIGNER_TLS_KEY_FILE_PATH} files must be set"
+                "When {CATALYST_NODE_ECDSA_PRIVATE_KEY} is not set, {WEB3SIGNER_L1_URL}, {WEB3SIGNER_L2_URL} and {PRECONFER_ADDRESS} must be set"
             ));
         }
-    } else if remote_settings.contains(&true) {
+    } else if required_remote_settings.contains(&true) || web3signer_tls.is_some() {
         return Err(anyhow::anyhow!(
             "When {CATALYST_NODE_ECDSA_PRIVATE_KEY} is set, {WEB3SIGNER_L1_URL}, {WEB3SIGNER_L2_URL}, {PRECONFER_ADDRESS} and the {WEB3SIGNER_TLS_CA_FILE_PATH}, {WEB3SIGNER_TLS_CERT_FILE_PATH} and {WEB3SIGNER_TLS_KEY_FILE_PATH} files must not be set"
         ));

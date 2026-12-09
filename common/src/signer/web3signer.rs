@@ -1,4 +1,3 @@
-use crate::utils::retry::backoff_retry_with_timeout;
 use alloy::{
     consensus::{
         TxEnvelope,
@@ -18,8 +17,9 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 use tracing::info;
 
-/// PEM files for mutual TLS with the remote signer: the CA that the signer's server certificate
-/// must chain to, and the client certificate and key that identify this node to the signer.
+/// PEM files for mutual TLS with the remote signer, as op-signer requires: the CA that the
+/// signer's server certificate must chain to, and the client certificate and key that identify
+/// this node to the signer.
 #[derive(Debug, Clone)]
 pub struct SignerTls {
     pub ca_file: PathBuf,
@@ -71,16 +71,60 @@ impl TlsPem {
     }
 }
 
-/// Signs transactions for one configured address through a JSON-RPC signer that implements
-/// `eth_signTransaction` and `health_status` behind mutual TLS, such as op-signer.
+/// How requests reach the signer.
+#[derive(Debug)]
+enum Transport {
+    /// HTTP, or HTTPS that trusts the system roots, with no client certificate. This is how
+    /// Consensys Web3Signer is reached.
+    Plain(reqwest::Client),
+    /// HTTPS with mutual TLS, as op-signer requires.
+    Mtls {
+        tls: SignerTls,
+        /// The TLS files as last read, and the client built from them.
+        current: Mutex<(TlsPem, reqwest::Client)>,
+    },
+}
+
+impl Transport {
+    fn new(tls: Option<SignerTls>) -> Result<Self, Error> {
+        let Some(tls) = tls else {
+            return Ok(Self::Plain(reqwest::Client::builder().build()?));
+        };
+        let pem = tls.read()?;
+        let client = pem.client()?;
+        Ok(Self::Mtls {
+            tls,
+            current: Mutex::new((pem, client)),
+        })
+    }
+
+    /// With mutual TLS, the client for the TLS files now on disk. It is rebuilt only when their
+    /// contents change, so open connections are reused and every new handshake presents the
+    /// current certificate.
+    fn client(&self) -> Result<reqwest::Client, Error> {
+        let (tls, current) = match self {
+            Self::Plain(client) => return Ok(client.clone()),
+            Self::Mtls { tls, current } => (tls, current),
+        };
+        let pem = tls.read()?;
+        let mut current = current.lock().unwrap_or_else(PoisonError::into_inner);
+        if current.0 != pem {
+            let client = pem.client()?;
+            *current = (pem, client);
+            info!("Web3Signer: TLS files changed, new connections use them");
+        }
+        Ok(current.1.clone())
+    }
+}
+
+/// Signs transactions for one configured address through a JSON-RPC `eth_signTransaction`
+/// signer: op-signer over mutual TLS, or Consensys Web3Signer.
 #[derive(Debug)]
 pub struct Web3Signer {
     url: reqwest::Url,
     address: Address,
     timeout: Duration,
-    tls: SignerTls,
-    /// The TLS files as last read, and the client built from them.
-    current: Mutex<(TlsPem, reqwest::Client)>,
+    transport: Transport,
 }
 
 /// `eth_signTransaction` parameters with geth `TransactionArgs` field names. Blobs, KZG
@@ -152,47 +196,65 @@ struct JsonRpcResponse<T> {
     error: Option<Value>,
 }
 
+/// The `error` member of a JSON-RPC response.
+#[derive(Debug)]
+struct JsonRpcError(Value);
+
+impl std::fmt::Display for JsonRpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "JSON-RPC error: {}", self.0)
+    }
+}
+
+impl std::error::Error for JsonRpcError {}
+
+/// op-signer's codes for a transaction it refuses as invalid (-32010) or as not allowed by the
+/// caller's policy (-32011). The same request gets the same answer, so it is not retried.
+const REFUSAL_CODES: [i64; 2] = [-32010, -32011];
+
+fn is_refusal(error: &Error) -> bool {
+    error
+        .downcast_ref::<JsonRpcError>()
+        .and_then(|error| error.0["code"].as_i64())
+        .is_some_and(|code| REFUSAL_CODES.contains(&code))
+}
+
 impl Web3Signer {
-    /// Calls `health_status` once, so a wrong URL, CA or client certificate fails here rather
-    /// than at the first signature.
+    /// With `tls` (op-signer), the URL must be `https` and `health_status` is called once, so a
+    /// wrong URL, CA or client certificate fails here rather than at the first signature.
+    /// Without `tls` (Web3Signer), the URL is `http` or `https` and nothing is called.
     pub async fn new(
         url: &str,
-        tls: SignerTls,
+        tls: Option<SignerTls>,
         timeout: Duration,
         address: Address,
     ) -> Result<Self, Error> {
         let url = reqwest::Url::parse(url)
             .map_err(|e| anyhow::anyhow!("Web3Signer: invalid URL {url}: {e}"))?;
-        let pem = tls.read()?;
-        let client = pem.client()?;
+        match (url.scheme(), &tls) {
+            ("https", _) | ("http", None) => {}
+            (scheme, _) => {
+                return Err(anyhow::anyhow!(
+                    "Web3Signer: URL scheme {scheme} is not supported: use https with the TLS files, http or https without them"
+                ));
+            }
+        }
         let signer = Self {
             url,
             address,
             timeout,
-            tls,
-            current: Mutex::new((pem, client)),
+            transport: Transport::new(tls)?,
         };
-        tokio::time::timeout(timeout, signer.call::<Value>("health_status", &json!([])))
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!("Web3Signer: health_status got no response within {timeout:?}")
-            })?
-            .map_err(|e| anyhow::anyhow!("Web3Signer: health_status failed: {e:#}"))?;
+        if let Transport::Mtls { .. } = signer.transport {
+            tokio::time::timeout(timeout, signer.call::<Value>("health_status", &json!([])))
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!("Web3Signer: health_status got no response within {timeout:?}")
+                })?
+                .map_err(|e| anyhow::anyhow!("Web3Signer: health_status failed: {e:#}"))?;
+        }
         info!("Web3Signer: signing as {address} through {}", signer.url);
         Ok(signer)
-    }
-
-    /// Client for the TLS files now on disk. It is rebuilt only when their contents change, so
-    /// open connections are reused and every new handshake presents the current certificate.
-    fn client(&self) -> Result<reqwest::Client, Error> {
-        let pem = self.tls.read()?;
-        let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
-        if current.0 != pem {
-            let client = pem.client()?;
-            *current = (pem, client);
-            info!("Web3Signer: TLS files changed, new connections use them");
-        }
-        Ok(current.1.clone())
     }
 
     /// One JSON-RPC request, with no retry and no deadline.
@@ -204,6 +266,7 @@ impl Web3Signer {
             "params": params,
         });
         let response: JsonRpcResponse<T> = self
+            .transport
             .client()?
             .post(self.url.clone())
             .json(&body)
@@ -214,7 +277,7 @@ impl Web3Signer {
             .await?;
         match (response.result, response.error) {
             (Some(result), None) => Ok(result),
-            (_, Some(error)) => Err(anyhow::anyhow!("JSON-RPC error: {error}")),
+            (_, Some(error)) => Err(JsonRpcError(error).into()),
             (None, None) => Err(anyhow::anyhow!("JSON-RPC response has no result")),
         }
     }
@@ -241,33 +304,32 @@ impl Web3Signer {
         Ok(*signed.signature())
     }
 
-    /// Retries failed attempts with backoff. The call, retries included, ends within `timeout`.
+    /// Retries failed attempts with backoff, except a refusal. The call, retries included, ends
+    /// within `timeout`.
     async fn eth_sign_transaction(&self, args: &TransactionArgs) -> Result<Bytes, Error> {
         let params = json!([args]);
-        let last_error = Mutex::new(String::from("none"));
-        let attempts = backoff_retry_with_timeout(
-            || async {
-                self.call("eth_signTransaction", &params)
-                    .await
-                    .inspect_err(|e| {
-                        *last_error.lock().unwrap_or_else(PoisonError::into_inner) =
-                            format!("{e:#}")
-                    })
-            },
-            Duration::from_millis(10),
-            Duration::from_secs(1),
-            self.timeout,
-        );
-        tokio::time::timeout(self.timeout, attempts)
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "Web3Signer: no signed transaction within {:?}, last error: {}",
-                    self.timeout,
-                    last_error.lock().unwrap_or_else(PoisonError::into_inner)
-                )
-            })?
-            .map_err(|e| anyhow::anyhow!("Web3Signer: eth_signTransaction failed: {e}"))
+        let mut last_error = None;
+        let attempts = async {
+            let mut delay = Duration::from_millis(10);
+            loop {
+                match self.call("eth_signTransaction", &params).await {
+                    Ok(raw) => return Ok(raw),
+                    Err(e) if is_refusal(&e) => return Err(e),
+                    Err(e) => last_error = Some(e),
+                }
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(1));
+            }
+        };
+        let result = tokio::time::timeout(self.timeout, attempts).await;
+        let Ok(result) = result else {
+            return Err(anyhow::anyhow!(
+                "Web3Signer: no signed transaction within {:?}, last error: {}",
+                self.timeout,
+                last_error.map_or("none".to_string(), |e| format!("{e:#}"))
+            ));
+        };
+        result.map_err(|e| anyhow::anyhow!("Web3Signer: eth_signTransaction refused: {e:#}"))
     }
 }
 
@@ -561,12 +623,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn without_tls_files_https_trusts_the_system_roots_only() {
+        let fake = FakeSigner::start(&Pki::new(), Behavior::Honest).await;
+        let timeout = Duration::from_millis(300);
+        let remote = Web3Signer::new(&fake.url, None, timeout, test_address())
+            .await
+            .unwrap();
+
+        assert!(remote.sign_transaction(&mut eip1559_tx()).await.is_err());
+        assert!(fake.seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn url_must_be_https_with_tls_files_and_http_or_https_without() {
+        let pki = Pki::new();
+        let tls = TlsDir::new(&pki, &pki.issue("catalyst"));
+        let new = |url: &'static str, tls| {
+            Web3Signer::new(url, tls, Duration::from_millis(100), test_address())
+        };
+
+        assert!(new("http://127.0.0.1:1", Some(tls.files())).await.is_err());
+        assert!(new("ftp://127.0.0.1:1", None).await.is_err());
+        assert!(new("http://127.0.0.1:1", None).await.is_ok());
+        assert!(new("https://127.0.0.1:1", None).await.is_ok());
+    }
+
+    #[tokio::test]
     async fn signing_fails_within_the_deadline_when_the_signer_never_answers() {
         let pki = Pki::new();
         let fake = FakeSigner::start(&pki, Behavior::NeverAnswersSigning).await;
         let tls = TlsDir::new(&pki, &pki.issue("catalyst"));
         let timeout = Duration::from_millis(500);
-        let remote = Web3Signer::new(&fake.url, tls.files(), timeout, test_address())
+        let remote = Web3Signer::new(&fake.url, Some(tls.files()), timeout, test_address())
             .await
             .unwrap();
 

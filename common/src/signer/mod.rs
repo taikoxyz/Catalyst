@@ -31,7 +31,7 @@ pub async fn create_signer(
         catalyst_node_ecdsa_private_key,
         preconfer_address,
     ) {
-        (Some(web3signer_url), Some(tls), None, Some(address)) => Signer::Web3signer(Arc::new(
+        (Some(web3signer_url), tls, None, Some(address)) => Signer::Web3signer(Arc::new(
             Web3Signer::new(&web3signer_url, tls, SIGNER_TIMEOUT, address).await?,
         )),
         (None, None, Some(private_key), None) => {
@@ -40,7 +40,7 @@ pub async fn create_signer(
         }
         _ => {
             return Err(anyhow::anyhow!(
-                "Set either a private key, or a Web3Signer URL with its TLS files and the preconfer address"
+                "Set either a private key, or a Web3Signer URL and the preconfer address"
             ));
         }
     };
