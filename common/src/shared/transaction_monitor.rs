@@ -675,7 +675,7 @@ impl TransactionMonitorThread {
 mod tests {
     use super::TransactionMonitor;
     use crate::{
-        l1::config::EthereumL1Config,
+        l1::{config::EthereumL1Config, transaction_error::TransactionError},
         metrics::Metrics,
         shared::alloy_tools::construct_alloy_provider,
         signer::{
@@ -725,8 +725,14 @@ mod tests {
         })
     }
 
-    /// An L1 node of a chain that mines the transactions that the backup node received.
-    async fn start_node(node: usize, sent: Sent) -> (mockito::ServerGuard, mockito::Mock) {
+    /// An L1 node. It takes the first `accepts` raw transactions and refuses the next ones, and
+    /// `mined` decides whether the chain mined a transaction that it knows.
+    async fn start_node(
+        node: usize,
+        sent: Sent,
+        accepts: usize,
+        mined: impl Fn(&[(usize, Bytes)], B256) -> bool + Send + Sync + 'static,
+    ) -> (mockito::ServerGuard, mockito::Mock) {
         let block = AtomicU64::new(1);
         let mut server = mockito::Server::new_async().await;
         let mock = server
@@ -744,14 +750,22 @@ mod tests {
                         let raw: Bytes = serde_json::from_value(param).unwrap();
                         let hash = hash_of(&raw);
                         sent.push((node, raw));
+                        if sent.iter().filter(|(to, _)| *to == node).count() > accepts {
+                            let error = json!({"code": -32000, "message": "unavailable"});
+                            return serde_json::to_vec(
+                                &json!({"jsonrpc": "2.0", "id": body["id"], "error": error}),
+                            )
+                            .unwrap();
+                        }
                         json!(hash)
                     }
                     "eth_getTransactionReceipt" => {
                         let hash: B256 = serde_json::from_value(param).unwrap();
-                        let mined = sent
-                            .iter()
-                            .any(|(node, raw)| *node == BACKUP && hash_of(raw) == hash);
-                        if mined { receipt(hash) } else { Value::Null }
+                        if mined(&sent, hash) {
+                            receipt(hash)
+                        } else {
+                            Value::Null
+                        }
                     }
                     _ => Value::Null,
                 };
@@ -763,20 +777,25 @@ mod tests {
         (server, mock)
     }
 
-    /// A remote signer whose signatures differ on every call gets one request per fee version, and
-    /// every L1 node receives the transaction it signed, so the monitor watches the hash that the
-    /// chain mines whichever node it came through.
-    #[tokio::test]
-    async fn every_node_receives_the_one_signed_transaction() {
-        let remote = FakeSigner::start_web3signer(Behavior::Randomized).await;
+    struct Outcome {
+        watched: Option<B256>,
+        confirmed: bool,
+        error: Option<TransactionError>,
+    }
+
+    async fn monitor_one(
+        remote: &FakeSigner,
+        execution_rpc_urls: Vec<String>,
+        max_attempts_to_send_tx: u64,
+    ) -> Outcome {
         let signer = create_signer(Some(remote.url.clone()), None, None, Some(test_address()))
             .await
             .unwrap();
-        let sent = Sent::default();
-        let (primary, _primary_mock) = start_node(PRIMARY, sent.clone()).await;
-        let (backup, _backup_mock) = start_node(BACKUP, sent.clone()).await;
+        let provider = construct_alloy_provider(&signer, &execution_rpc_urls[0])
+            .await
+            .unwrap();
         let config = EthereumL1Config {
-            execution_rpc_urls: vec![primary.url(), backup.url()],
+            execution_rpc_urls,
             consensus_rpc_url: String::new(),
             consensus_rpc_timeout: Duration::from_secs(1),
             blob_indexer_url: None,
@@ -785,16 +804,13 @@ mod tests {
             slot_duration_sec: 12,
             slots_per_epoch: 32,
             preconf_heartbeat_ms: 2000,
-            max_attempts_to_send_tx: 1,
+            max_attempts_to_send_tx,
             max_attempts_to_wait_tx: 1,
             delay_between_tx_attempts_sec: 1,
-            signer: signer.clone(),
+            signer,
             preconfer_address: Some(test_address()),
             extra_gas_percentage: 0,
         };
-        let provider = construct_alloy_provider(&signer, &primary.url())
-            .await
-            .unwrap();
         let (errors_sender, mut errors) = tokio::sync::mpsc::channel(8);
         let monitor = TransactionMonitor::new(
             provider,
@@ -814,21 +830,89 @@ mod tests {
             .with_input(Bytes::from_static(&[0x12, 0x34]));
 
         let handles = monitor.monitor_new_transaction(tx, 6).await.unwrap();
-        let watched = handles.tx_hash_receiver.await.unwrap();
-        let confirmed = handles.tx_result_receiver.await.unwrap();
+        Outcome {
+            watched: handles.tx_hash_receiver.await.ok(),
+            confirmed: handles.tx_result_receiver.await.unwrap(),
+            error: errors.try_recv().ok(),
+        }
+    }
+
+    /// A remote signer whose signatures differ on every call gets one request per fee version, and
+    /// every L1 node receives the transaction it signed, so the monitor watches the hash that the
+    /// chain mines whichever node it came through.
+    #[tokio::test]
+    async fn every_node_receives_the_one_signed_transaction() {
+        let remote = FakeSigner::start_web3signer(Behavior::Randomized).await;
+        let sent = Sent::default();
+        let mined_by_backup = |sent: &[(usize, Bytes)], hash| {
+            sent.iter()
+                .any(|(node, raw)| *node == BACKUP && hash_of(raw) == hash)
+        };
+        let (primary, _primary_mock) =
+            start_node(PRIMARY, sent.clone(), usize::MAX, mined_by_backup).await;
+        let (backup, _backup_mock) =
+            start_node(BACKUP, sent.clone(), usize::MAX, mined_by_backup).await;
+
+        let outcome = monitor_one(&remote, vec![primary.url(), backup.url()], 1).await;
 
         let sent = sent.lock().unwrap().clone();
         let nodes: Vec<usize> = sent.iter().map(|(node, _)| *node).collect();
         assert_eq!(nodes, vec![PRIMARY, BACKUP]);
         assert_eq!(sent[0].1, sent[1].1);
-        assert_eq!(watched, hash_of(&sent[0].1));
-        assert!(confirmed);
-        assert!(errors.try_recv().is_err());
-        let signatures = remote
-            .seen()
-            .iter()
-            .filter(|seen| seen.body["method"] == "eth_signTransaction")
-            .count();
-        assert_eq!(signatures, 1);
+        assert_eq!(outcome.watched, Some(hash_of(&sent[0].1)));
+        assert!(outcome.confirmed);
+        assert!(outcome.error.is_none());
+        assert_eq!(remote.sign_requests(), 1);
+    }
+
+    /// The chain mines the first transaction only once the monitor asked for the signature of its
+    /// replacement. Returns the number of raw transactions that the node received.
+    async fn confirms_first_after_failed_replacement(behavior: Behavior, accepts: usize) -> usize {
+        let remote = Arc::new(FakeSigner::start_web3signer(behavior).await);
+        let sent = Sent::default();
+        let signer = remote.clone();
+        let (node, _mock) = start_node(PRIMARY, sent.clone(), accepts, move |sent, hash| {
+            signer.sign_requests() == 2 && hash_of(&sent[0].1) == hash
+        })
+        .await;
+
+        let outcome = monitor_one(&remote, vec![node.url()], 3).await;
+
+        let sent = sent.lock().unwrap().clone();
+        assert_eq!(outcome.watched, Some(hash_of(&sent[0].1)));
+        assert!(outcome.confirmed);
+        assert!(outcome.error.is_none());
+        assert_eq!(remote.sign_requests(), 2);
+        sent.len()
+    }
+
+    #[tokio::test]
+    async fn confirms_the_sent_transaction_when_the_signer_refuses_its_replacement() {
+        let received =
+            confirms_first_after_failed_replacement(Behavior::RefusesAfterFirst, usize::MAX).await;
+        assert_eq!(received, 1);
+    }
+
+    #[tokio::test]
+    async fn confirms_the_sent_transaction_when_the_node_refuses_its_replacement() {
+        let received = confirms_first_after_failed_replacement(Behavior::Honest, 1).await;
+        assert_eq!(received, 2);
+    }
+
+    #[tokio::test]
+    async fn reports_an_error_when_the_first_signature_is_refused() {
+        let remote = FakeSigner::start_web3signer(Behavior::FailsOnce(-32011)).await;
+        let sent = Sent::default();
+        let (node, _mock) = start_node(PRIMARY, sent.clone(), usize::MAX, |_, _| false).await;
+
+        let outcome = monitor_one(&remote, vec![node.url()], 3).await;
+
+        assert!(sent.lock().unwrap().is_empty());
+        assert_eq!(outcome.watched, None);
+        assert!(!outcome.confirmed);
+        assert!(matches!(
+            outcome.error,
+            Some(TransactionError::TransactionReverted)
+        ));
     }
 }

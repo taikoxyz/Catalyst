@@ -418,13 +418,6 @@ mod tests {
         (fake, signer)
     }
 
-    fn sign_requests(fake: &FakeSigner) -> usize {
-        fake.seen()
-            .iter()
-            .filter(|seen| seen.body["method"] == "eth_signTransaction")
-            .count()
-    }
-
     async fn sign(
         signer: &Signer,
         tx: TypedTransaction,
@@ -567,7 +560,7 @@ mod tests {
         let (fake, _tls, remote) = connect(Behavior::FailsOnce(-32011)).await;
 
         assert!(sign(&remote, eip1559_tx().into()).await.is_err());
-        assert_eq!(sign_requests(&fake), 1);
+        assert_eq!(fake.sign_requests(), 1);
     }
 
     /// op-signer also answers -32010 when its key backend fails, for example on a KMS quota error.
@@ -577,7 +570,7 @@ mod tests {
             let (fake, _tls, remote) = connect(Behavior::FailsOnce(code)).await;
 
             sign(&remote, eip1559_tx().into()).await.unwrap();
-            assert_eq!(sign_requests(&fake), 2, "code {code}");
+            assert_eq!(fake.sign_requests(), 2, "code {code}");
         }
     }
 

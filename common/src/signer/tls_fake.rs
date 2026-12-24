@@ -127,6 +127,9 @@ pub enum Behavior {
     /// Answers the first `eth_signTransaction` with a JSON-RPC error with this code, and the
     /// next ones like [`Behavior::Honest`].
     FailsOnce(i64),
+    /// Answers the first `eth_signTransaction` like [`Behavior::Honest`], and the next ones with
+    /// op-signer's policy refusal.
+    RefusesAfterFirst,
     /// Signs like [`Behavior::Honest`] with a random ECDSA nonce, as a KMS key does, so every
     /// request gets a different valid signature.
     Randomized,
@@ -188,6 +191,13 @@ impl FakeSigner {
 
     pub fn seen(&self) -> Vec<Seen> {
         self.seen.lock().unwrap().clone()
+    }
+
+    pub fn sign_requests(&self) -> usize {
+        self.seen()
+            .iter()
+            .filter(|seen| seen.body["method"] == "eth_signTransaction")
+            .count()
     }
 }
 
@@ -296,6 +306,10 @@ impl Requests {
                     Behavior::FailsOnce(code) if first => Err(json!({
                         "code": code,
                         "message": "refused by the fake signer",
+                    })),
+                    Behavior::RefusesAfterFirst if !first => Err(json!({
+                        "code": -32011,
+                        "message": "to address not authorized",
                     })),
                     behavior => Ok(sign(&body["params"][0], behavior)),
                 }
