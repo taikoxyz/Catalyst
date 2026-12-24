@@ -10,6 +10,7 @@ All notable changes to Catalyst are documented here, organized by release versio
 
 ### Fixes
 - Sign each L1 transaction once per fee bump and send the same bytes to every L1 RPC. A signer whose signatures differ on every call, such as a KMS key, gave each RPC a different hash, and the monitor watched only the first (#11)
+- Keep watching an L1 transaction that was already sent when its replacement with higher fees cannot be signed or sent. The monitor stopped and reported `TransactionReverted`, even if the chain then mined the transaction (#11)
 
 ### Config Changes
 - Add optional `WEB3SIGNER_TLS_CA_FILE_PATH`, `WEB3SIGNER_TLS_CERT_FILE_PATH` and `WEB3SIGNER_TLS_KEY_FILE_PATH`, all three or none. With them (op-signer), `WEB3SIGNER_L1_URL` and `WEB3SIGNER_L2_URL` must be HTTPS and `health_status` must answer at startup. Without them (Web3Signer), the URLs stay HTTP or HTTPS and `eth_accounts` must list `PRECONFER_ADDRESS` at startup, as before (#11)

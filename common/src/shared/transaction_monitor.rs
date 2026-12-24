@@ -319,13 +319,14 @@ impl TransactionMonitorThread {
                 return;
             }
 
-            let pending_tx =
-                if let Some(pending_tx) = self.send_transaction(tx_clone, sending_attempt).await {
-                    pending_tx
-                } else {
-                    self.notify_result(false);
-                    return;
-                };
+            let pending_tx = if let Some(pending_tx) = self.send_transaction(tx_clone).await {
+                pending_tx
+            } else if self.sent_tx_hashes.is_empty() {
+                self.notify_result(false);
+                return;
+            } else {
+                break;
+            };
 
             let tx_hash = *pending_tx.tx_hash();
             self.sent_tx_hashes.push(tx_hash);
@@ -481,13 +482,11 @@ impl TransactionMonitorThread {
     async fn send_transaction(
         &self,
         tx: TransactionRequest,
-        sending_attempt: u64,
     ) -> Option<PendingTransactionBuilder<alloy::network::Ethereum>> {
         let signed = match tx.build(&self.config.wallet).await {
             Ok(signed) => signed.encoded_2718(),
             Err(e) => {
-                self.handle_rpc_error(RpcError::local_usage(e), sending_attempt)
-                    .await;
+                self.handle_rpc_error(RpcError::local_usage(e)).await;
                 return None;
             }
         };
@@ -498,7 +497,7 @@ impl TransactionMonitorThread {
                 Some(pending_tx)
             }
             Err(e) => {
-                self.handle_rpc_error(e, sending_attempt).await;
+                self.handle_rpc_error(e).await;
                 None
             }
         }
@@ -534,19 +533,17 @@ impl TransactionMonitorThread {
         }
     }
 
-    async fn handle_rpc_error(&self, e: RpcError<TransportErrorKind>, sending_attempt: u64) {
-        if let RpcError::ErrorResp(err) = &e {
-            if err.message.contains("nonce too low") {
-                if !self.verify_tx_included(sending_attempt).await {
-                    self.send_error_signal(TransactionError::TransactionReverted)
-                        .await;
-                }
-                return;
-            } else if let Some(error) = tools::convert_error_payload(&err.message) {
-                error!("Failed to send transaction: {}", error);
-                self.send_error_signal(error).await;
-                return;
-            }
+    async fn handle_rpc_error(&self, e: RpcError<TransportErrorKind>) {
+        if !self.sent_tx_hashes.is_empty() {
+            warn!("Failed to replace transaction, waiting for the ones already sent: {e}");
+            return;
+        }
+        if let RpcError::ErrorResp(err) = &e
+            && let Some(error) = tools::convert_error_payload(&err.message)
+        {
+            error!("Failed to send transaction: {}", error);
+            self.send_error_signal(error).await;
+            return;
         }
 
         // TODO if it is not revert then rebuild rpc client and retry on rpc error
