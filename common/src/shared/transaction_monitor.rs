@@ -36,11 +36,21 @@ pub enum TxStatus {
     Pending,
 }
 
+/// How the monitoring of a transaction ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxResult {
+    Confirmed,
+    /// Mined, with a failed receipt.
+    Reverted,
+    /// No receipt. If the transaction was sent, the chain may still mine it.
+    NotConfirmed,
+}
+
 /// Receivers returned by `monitor_new_transaction` so the caller can track progress
 /// without coupling the monitor's API to sender types.
 pub struct TxMonitorHandles {
     pub tx_hash_receiver: tokio::sync::oneshot::Receiver<B256>,
-    pub tx_result_receiver: tokio::sync::oneshot::Receiver<bool>,
+    pub tx_result_receiver: tokio::sync::oneshot::Receiver<TxResult>,
 }
 
 #[derive(Debug, Clone)]
@@ -71,7 +81,7 @@ pub struct TransactionMonitorThread {
     chain_id: u64,
     sent_tx_hashes: Vec<FixedBytes<32>>,
     tx_hash_notifier: Option<tokio::sync::oneshot::Sender<B256>>,
-    tx_result_notifier: tokio::sync::oneshot::Sender<bool>,
+    tx_result_notifier: tokio::sync::oneshot::Sender<TxResult>,
 }
 
 //#[derive(Debug)]
@@ -212,7 +222,7 @@ impl TransactionMonitorThread {
         metrics: Arc<Metrics>,
         chain_id: u64,
         tx_hash_notifier: tokio::sync::oneshot::Sender<B256>,
-        tx_result_notifier: tokio::sync::oneshot::Sender<bool>,
+        tx_result_notifier: tokio::sync::oneshot::Sender<TxResult>,
     ) -> Self {
         Self {
             provider,
@@ -232,9 +242,9 @@ impl TransactionMonitorThread {
         })
     }
 
-    fn notify_result(self, success: bool) {
-        if let Err(err) = self.tx_result_notifier.send(success) {
-            debug!("Transaction result ({err}) signal dropped (receiver not listening)");
+    fn notify_result(self, result: TxResult) {
+        if let Err(err) = self.tx_result_notifier.send(result) {
+            debug!("Transaction result ({err:?}) signal dropped (receiver not listening)");
         }
     }
 
@@ -261,7 +271,7 @@ impl TransactionMonitorThread {
         if !matches!(tx.buildable_type(), Some(TxType::Eip1559 | TxType::Eip4844)) {
             self.send_error_signal(TransactionError::UnsupportedTransactionType)
                 .await;
-            self.notify_result(false);
+            self.notify_result(TxResult::NotConfirmed);
             return;
         }
         tx.set_chain_id(self.chain_id);
@@ -314,7 +324,7 @@ impl TransactionMonitorThread {
                     error!("Failed to get L1 block number: {}", e);
                     self.send_error_signal(TransactionError::GetBlockNumberFailed)
                         .await;
-                    self.notify_result(false);
+                    self.notify_result(TxResult::NotConfirmed);
                     return;
                 }
             };
@@ -322,7 +332,7 @@ impl TransactionMonitorThread {
             let sent = if let Some(sent) = self.send_transaction(tx_clone).await {
                 sent
             } else if self.sent_tx_hashes.is_empty() {
-                self.notify_result(false);
+                self.notify_result(TxResult::NotConfirmed);
                 return;
             } else {
                 break;
@@ -357,11 +367,11 @@ impl TransactionMonitorThread {
                 max_fee_per_blob_gas
             );
 
-            if let Some(confirmed) = self
+            if let Some(result) = self
                 .is_transaction_handled_by_builder(tx_hash, l1_block_at_send, sending_attempt)
                 .await
             {
-                self.notify_result(confirmed);
+                self.notify_result(result);
                 return;
             }
 
@@ -376,18 +386,17 @@ impl TransactionMonitorThread {
 
         //Wait for transaction result
         let mut wait_attempt = 0;
-        let mut result: Option<bool> = None;
+        let mut result: Option<TxResult> = None;
         if let Some(tx_hash) = self.sent_tx_hashes.last() {
             while wait_attempt < self.config.max_attempts_to_wait_tx {
-                if let Some(confirmed) = self
+                result = self
                     .is_transaction_handled_by_builder(
                         *tx_hash,
                         l1_block_at_send,
                         self.config.max_attempts_to_send_tx,
                     )
-                    .await
-                {
-                    result = Some(confirmed);
+                    .await;
+                if result.is_some() {
                     break;
                 }
                 warn!("🟣 Transaction watcher timed out without a result. Waiting...");
@@ -396,7 +405,7 @@ impl TransactionMonitorThread {
         }
 
         match result {
-            Some(confirmed) => self.notify_result(confirmed),
+            Some(result) => self.notify_result(result),
             None => {
                 if wait_attempt >= self.config.max_attempts_to_wait_tx {
                     error!(
@@ -408,31 +417,31 @@ impl TransactionMonitorThread {
                     );
                     self.send_error_signal(TransactionError::NotConfirmed).await;
                 }
-                self.notify_result(false);
+                self.notify_result(TxResult::NotConfirmed);
             }
         }
     }
 
-    /// Returns Some(true) if confirmed, Some(false) if failed, None if still pending.
+    /// Returns `None` if the transaction is still pending.
     async fn is_transaction_handled_by_builder(
         &self,
         tx_hash: B256,
         l1_block_at_send: u64,
         sending_attempt: u64,
-    ) -> Option<bool> {
+    ) -> Option<TxResult> {
         loop {
             let check_tx = PendingTransactionBuilder::new(self.provider.root().clone(), tx_hash);
             let tx_status = self.wait_for_tx_receipt(check_tx, sending_attempt).await;
             match tx_status {
-                TxStatus::Confirmed => return Some(true),
+                TxStatus::Confirmed => return Some(TxResult::Confirmed),
                 TxStatus::Failed(err_str) => {
                     if let Some(error) = tools::convert_error_payload(&err_str) {
                         self.send_error_signal(error).await;
-                        return Some(false);
+                        return Some(TxResult::Reverted);
                     }
                     self.send_error_signal(TransactionError::TransactionReverted)
                         .await;
-                    return Some(false);
+                    return Some(TxResult::Reverted);
                 }
                 TxStatus::Pending => {} // Continue with retry attempts
             }
@@ -444,7 +453,7 @@ impl TransactionMonitorThread {
                     error!("Failed to get L1 block number: {}", e);
                     self.send_error_signal(TransactionError::GetBlockNumberFailed)
                         .await;
-                    return Some(false);
+                    return Some(TxResult::NotConfirmed);
                 }
             };
             if current_l1_height != l1_block_at_send {
@@ -635,7 +644,7 @@ fn is_already_known(error: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::TransactionMonitor;
+    use super::{TransactionMonitor, TxResult};
     use crate::{
         l1::{config::EthereumL1Config, transaction_error::TransactionError},
         metrics::Metrics,
@@ -784,7 +793,7 @@ mod tests {
 
     struct Outcome {
         watched: Option<B256>,
-        confirmed: bool,
+        result: TxResult,
         error: Option<TransactionError>,
     }
 
@@ -837,7 +846,7 @@ mod tests {
         let handles = monitor.monitor_new_transaction(tx, 6).await.unwrap();
         Outcome {
             watched: handles.tx_hash_receiver.await.ok(),
-            confirmed: handles.tx_result_receiver.await.unwrap(),
+            result: handles.tx_result_receiver.await.unwrap(),
             error: errors.try_recv().ok(),
         }
     }
@@ -864,7 +873,7 @@ mod tests {
         assert_eq!(nodes, vec![PRIMARY, BACKUP]);
         assert_eq!(sent[0].1, sent[1].1);
         assert_eq!(outcome.watched, Some(hash_of(&sent[0].1)));
-        assert!(outcome.confirmed);
+        assert_eq!(outcome.result, TxResult::Confirmed);
         assert!(outcome.error.is_none());
         assert_eq!(remote.sign_requests(), 1);
     }
@@ -891,7 +900,7 @@ mod tests {
     }
 
     fn assert_reverted(outcome: &Outcome) {
-        assert!(!outcome.confirmed);
+        assert_eq!(outcome.result, TxResult::Reverted);
         assert!(matches!(
             outcome.error,
             Some(TransactionError::TransactionReverted)
@@ -906,7 +915,7 @@ mod tests {
         .await;
         assert_eq!(received.len(), 1);
         assert_eq!(outcome.watched, Some(received[0]));
-        assert!(outcome.confirmed);
+        assert_eq!(outcome.result, TxResult::Confirmed);
         assert!(outcome.error.is_none());
     }
 
@@ -920,7 +929,7 @@ mod tests {
             .await;
             assert_eq!(received.len(), 3);
             if status {
-                assert!(outcome.confirmed);
+                assert_eq!(outcome.result, TxResult::Confirmed);
                 assert!(outcome.error.is_none());
             } else {
                 assert_reverted(&outcome);
@@ -937,7 +946,7 @@ mod tests {
             .await;
             assert_eq!(received.len(), 2);
             if status {
-                assert!(outcome.confirmed);
+                assert_eq!(outcome.result, TxResult::Confirmed);
                 assert!(outcome.error.is_none());
             } else {
                 assert_reverted(&outcome);
@@ -964,7 +973,7 @@ mod tests {
             .await;
             assert_eq!(outcome.watched, Some(received[0]), "{answers:?}");
             assert_eq!(received.len(), answers.len(), "{answers:?}");
-            assert!(outcome.confirmed, "{answers:?}");
+            assert_eq!(outcome.result, TxResult::Confirmed, "{answers:?}");
             assert!(outcome.error.is_none(), "{answers:?}");
         }
     }
@@ -978,7 +987,7 @@ mod tests {
             (start.elapsed() > Duration::from_millis(1600)).then_some(true)
         })
         .await;
-        assert!(outcome.confirmed);
+        assert_eq!(outcome.result, TxResult::Confirmed);
         assert!(outcome.error.is_none());
     }
 
@@ -987,7 +996,7 @@ mod tests {
         let (outcome, received) =
             monitor_with(Behavior::Honest, &[NONCE_TOO_LOW], |_, _| None).await;
         assert_eq!(received.len(), 1);
-        assert!(!outcome.confirmed);
+        assert_eq!(outcome.result, TxResult::NotConfirmed);
         assert!(matches!(
             outcome.error,
             Some(TransactionError::NotConfirmed)
@@ -1003,7 +1012,7 @@ mod tests {
         let (outcome, received) = monitor_with(Behavior::Honest, ANSWERS, |_, _| None).await;
         assert_eq!(received.len(), 1);
         assert_eq!(outcome.watched, None);
-        assert!(!outcome.confirmed);
+        assert_eq!(outcome.result, TxResult::NotConfirmed);
         assert!(matches!(
             outcome.error,
             Some(TransactionError::InsufficientFunds)
@@ -1015,7 +1024,7 @@ mod tests {
         let (outcome, received) = monitor_with(Behavior::FailsOnce(-32011), &[], |_, _| None).await;
         assert!(received.is_empty());
         assert_eq!(outcome.watched, None);
-        assert!(!outcome.confirmed);
+        assert_eq!(outcome.result, TxResult::NotConfirmed);
         assert!(matches!(outcome.error, Some(TransactionError::BuildFailed)));
     }
 }

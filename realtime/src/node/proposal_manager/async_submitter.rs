@@ -7,13 +7,16 @@ use crate::raiko::{
 use alloy::consensus::SidecarBuilder;
 use alloy::primitives::B256;
 use anyhow::Error;
-use common::l1::ethereum_l1::EthereumL1;
+use common::{
+    l1::ethereum_l1::EthereumL1,
+    shared::transaction_monitor::{TxMonitorHandles, TxResult},
+};
 use std::sync::Arc;
 use taiko_protocol::shasta::BlobCoder;
 use taiko_protocol::shasta::manifest::{BlockManifest, DerivationSourceManifest};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use tracing::info;
+use tracing::{info, warn};
 
 pub struct SubmissionResult {
     pub new_last_finalized_block_hash: B256,
@@ -402,85 +405,7 @@ async fn submission_task(
         && (!user_op_ids.is_empty() || !l2_mempool_tx_hashes.is_empty())
     {
         tokio::spawn(async move {
-            let tx_hash = match handles.tx_hash_receiver.await {
-                Ok(tx_hash) => {
-                    for id in &user_op_ids {
-                        store.set(*id, &UserOpStatus::Processing { tx_hash });
-                    }
-                    for l2_tx_hash in &l2_mempool_tx_hashes {
-                        store.set_by_hash(*l2_tx_hash, &UserOpStatus::Processing { tx_hash });
-                    }
-                    Some(tx_hash)
-                }
-                Err(_) => {
-                    for id in &user_op_ids {
-                        store.set(
-                            *id,
-                            &UserOpStatus::Rejected {
-                                reason: "Transaction failed to send".to_string(),
-                            },
-                        );
-                    }
-                    for l2_tx_hash in &l2_mempool_tx_hashes {
-                        store.set_by_hash(
-                            *l2_tx_hash,
-                            &UserOpStatus::Rejected {
-                                reason: "Transaction failed to send".to_string(),
-                            },
-                        );
-                    }
-                    None
-                }
-            };
-
-            if tx_hash.is_some() {
-                match handles.tx_result_receiver.await {
-                    Ok(true) => {
-                        for id in &user_op_ids {
-                            store.set(*id, &UserOpStatus::Executed);
-                        }
-                        for l2_tx_hash in &l2_mempool_tx_hashes {
-                            store.set_by_hash(*l2_tx_hash, &UserOpStatus::Executed);
-                        }
-                    }
-                    Ok(false) => {
-                        for id in &user_op_ids {
-                            store.set(
-                                *id,
-                                &UserOpStatus::Rejected {
-                                    reason: "L1 multicall reverted".to_string(),
-                                },
-                            );
-                        }
-                        for l2_tx_hash in &l2_mempool_tx_hashes {
-                            store.set_by_hash(
-                                *l2_tx_hash,
-                                &UserOpStatus::Rejected {
-                                    reason: "L1 multicall reverted".to_string(),
-                                },
-                            );
-                        }
-                    }
-                    Err(_) => {
-                        for id in &user_op_ids {
-                            store.set(
-                                *id,
-                                &UserOpStatus::Rejected {
-                                    reason: "Transaction monitor dropped".to_string(),
-                                },
-                            );
-                        }
-                        for l2_tx_hash in &l2_mempool_tx_hashes {
-                            store.set_by_hash(
-                                *l2_tx_hash,
-                                &UserOpStatus::Rejected {
-                                    reason: "Transaction monitor dropped".to_string(),
-                                },
-                            );
-                        }
-                    }
-                }
-            }
+            track_l1_transaction(&store, &user_op_ids, &l2_mempool_tx_hashes, handles).await;
 
             // Clean up status entries after 60s (client should have polled by then)
             let cleanup_store = store.clone();
@@ -502,4 +427,113 @@ async fn submission_task(
         new_last_finalized_block_hash,
         new_last_finalized_block_number,
     })
+}
+
+/// Writes the state of the L1 transaction to the status of the user ops and L2 transactions in it.
+/// Without a receipt the status stays `Processing`, because the chain may still mine the
+/// transaction.
+async fn track_l1_transaction(
+    store: &UserOpStatusStore,
+    user_op_ids: &[u64],
+    l2_tx_hashes: &[B256],
+    handles: TxMonitorHandles,
+) {
+    let set_all = |status: UserOpStatus| {
+        for id in user_op_ids {
+            store.set(*id, &status);
+        }
+        for l2_tx_hash in l2_tx_hashes {
+            store.set_by_hash(*l2_tx_hash, &status);
+        }
+    };
+    let reject_all = |reason: &str| {
+        set_all(UserOpStatus::Rejected {
+            reason: reason.to_string(),
+        });
+    };
+
+    let Ok(tx_hash) = handles.tx_hash_receiver.await else {
+        reject_all("Transaction failed to send");
+        return;
+    };
+    set_all(UserOpStatus::Processing { tx_hash });
+    match handles.tx_result_receiver.await {
+        Ok(TxResult::Confirmed) => set_all(UserOpStatus::Executed),
+        Ok(TxResult::Reverted) => reject_all("L1 multicall reverted"),
+        Ok(TxResult::NotConfirmed) | Err(_) => {
+            warn!("No receipt for L1 transaction {tx_hash}, its user ops stay in processing");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::track_l1_transaction;
+    use crate::node::proposal_manager::bridge_handler::UserOpStatusStore;
+    use alloy::primitives::B256;
+    use common::shared::transaction_monitor::{TxMonitorHandles, TxResult};
+    use serde_json::{Value, json};
+    use tokio::sync::oneshot;
+
+    const USER_OP: u64 = 1;
+    const L2_TX: B256 = B256::repeat_byte(2);
+    const L1_TX: B256 = B256::repeat_byte(3);
+
+    /// The statuses that clients read after the monitor reports `tx_hash` and `result`. The
+    /// monitor drops a sender instead of reporting `None`.
+    async fn statuses(
+        store: &UserOpStatusStore,
+        tx_hash: Option<B256>,
+        result: Option<TxResult>,
+    ) -> [Value; 2] {
+        let (hash_sender, tx_hash_receiver) = oneshot::channel();
+        let (result_sender, tx_result_receiver) = oneshot::channel();
+        tx_hash.map(|tx_hash| hash_sender.send(tx_hash).unwrap());
+        result.map(|result| result_sender.send(result).unwrap());
+        let handles = TxMonitorHandles {
+            tx_hash_receiver,
+            tx_result_receiver,
+        };
+        track_l1_transaction(store, &[USER_OP], &[L2_TX], handles).await;
+        [store.get(USER_OP), store.get_by_hash(L2_TX)]
+            .map(|status| serde_json::to_value(status).unwrap())
+    }
+
+    #[tokio::test]
+    async fn rejects_user_ops_only_if_the_l1_transaction_was_not_sent_or_reverted() {
+        let path = std::env::temp_dir().join(format!("user-op-status-{}", std::process::id()));
+        let store = UserOpStatusStore::open(path.to_str().unwrap()).unwrap();
+        let rejected = |reason: &str| json!({"status": "Rejected", "reason": reason});
+        let executed = json!({"status": "Executed"});
+        let processing = json!({"status": "Processing", "tx_hash": L1_TX});
+        let cases = [
+            (Some(L1_TX), Some(TxResult::Confirmed), executed),
+            (
+                Some(L1_TX),
+                Some(TxResult::Reverted),
+                rejected("L1 multicall reverted"),
+            ),
+            (
+                Some(L1_TX),
+                Some(TxResult::NotConfirmed),
+                processing.clone(),
+            ),
+            (Some(L1_TX), None, processing),
+            (
+                None,
+                Some(TxResult::NotConfirmed),
+                rejected("Transaction failed to send"),
+            ),
+        ];
+        for (tx_hash, result, expected) in cases {
+            let statuses = statuses(&store, tx_hash, result).await;
+            assert_eq!(
+                statuses,
+                [expected.clone(), expected],
+                "{tx_hash:?} {result:?}"
+            );
+        }
+        drop(store);
+        std::fs::remove_dir_all(path).unwrap();
+    }
 }

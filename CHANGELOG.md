@@ -15,6 +15,7 @@ All notable changes to Catalyst are documented here, organized by release versio
 - Keep watching an L1 transaction when the L1 RPC gives no usable answer to `eth_sendRawTransaction`, because the RPC may have taken it (#11)
 - Keep watching an L1 transaction when the L1 RPC answers `eth_sendRawTransaction` with an error such as `request timed out` or `nonce too low`, because the chain may still mine it. Without a receipt the monitor reports `NotConfirmed` when the wait ends. Errors with a cause of their own, such as insufficient funds, are still reported at once (#11)
 - Report `BuildFailed`, not `TransactionReverted`, when the first signature for an L1 transaction fails, because nothing was sent. The Realtime node now exits on it, as Shasta does, instead of reorging its unproposed L2 blocks and continuing (#11)
+- Keep a Realtime user op or L2 transaction in `Processing` when its L1 transaction has no receipt. It became `Rejected` with `L1 multicall reverted`, even if the chain then mined the L1 transaction (#11)
 
 ### Config Changes
 - Add optional `WEB3SIGNER_TLS_CA_FILE_PATH`, `WEB3SIGNER_TLS_CERT_FILE_PATH` and `WEB3SIGNER_TLS_KEY_FILE_PATH`, all three or none. With them (op-signer), `WEB3SIGNER_L1_URL` and `WEB3SIGNER_L2_URL` must be HTTPS and `health_status` must answer at startup. Without them (Web3Signer), the URLs stay HTTP or HTTPS and `eth_accounts` must list `PRECONFER_ADDRESS` at startup, as before (#11)
