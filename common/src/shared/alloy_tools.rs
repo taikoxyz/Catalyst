@@ -4,10 +4,8 @@ use alloy::{
     primitives::B256,
     providers::{DynProvider, Provider, ProviderBuilder, WsConnect, ext::DebugApi},
     rpc::types::{Transaction, TransactionRequest, trace::geth::GethDebugTracingOptions},
-    signers::local::PrivateKeySigner,
 };
 use anyhow::Error;
-use std::str::FromStr;
 use tracing::debug;
 
 pub async fn check_for_revert_reason<P: Provider<Ethereum>>(
@@ -77,32 +75,12 @@ pub async fn construct_alloy_provider(
     signer: &Signer,
     execution_rpc_url: &str,
 ) -> Result<DynProvider, Error> {
-    match signer {
-        Signer::PrivateKey(private_key, _) => {
-            debug!(
-                "Creating alloy provider with URL: {} and private key signer.",
-                execution_rpc_url
-            );
-            let signer = PrivateKeySigner::from_str(private_key.as_str())?;
-
-            Ok(create_alloy_provider_with_wallet(signer.into(), execution_rpc_url).await?)
-        }
-        Signer::Web3signer(web3signer, address) => {
-            debug!(
-                "Creating alloy provider with URL: {} and web3signer signer.",
-                execution_rpc_url
-            );
-            let preconfer_address = *address;
-
-            let tx_signer = crate::signer::web3signer::Web3TxSigner::new(
-                web3signer.clone(),
-                preconfer_address,
-            )?;
-            let wallet = EthereumWallet::new(tx_signer);
-
-            Ok(create_alloy_provider_with_wallet(wallet, execution_rpc_url).await?)
-        }
-    }
+    debug!(
+        "Creating alloy provider with URL: {} and signer {}",
+        execution_rpc_url,
+        signer.get_address()
+    );
+    create_alloy_provider_with_wallet(signer.wallet()?, execution_rpc_url).await
 }
 
 #[derive(Debug)]

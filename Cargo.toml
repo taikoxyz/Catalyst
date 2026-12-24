@@ -93,6 +93,7 @@ permissionless = { path = "permissionless" }
 prometheus = { version = "0.14", default-features = false }
 rand = { version = "0.10", default-features = false }
 rand_core = { version = "0.9", default-features = false }
+rcgen = { version = "0.13", default-features = false, features = ["pem", "ring"] }
 realtime = { path = "realtime" }
 reqwest = { version = "0.13", default-features = true, features = ["json"] }
 rustls = { version = "0.23", default-features = true }
@@ -110,6 +111,7 @@ taiko_preconfirmation_types = { git = "https://github.com/taikoxyz/taiko-mono.gi
 taiko_protocol = { git = "https://github.com/taikoxyz/taiko-mono.git", rev = "9d1b842e323811ee0fc7b3881b51bd43fd9b6444", package = "protocol" }
 taiko_rpc = { git = "https://github.com/taikoxyz/taiko-mono.git", rev = "9d1b842e323811ee0fc7b3881b51bd43fd9b6444", package = "rpc" }
 tokio = { version = "1.49", default-features = false, features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false }
 tokio-util = { version = "0.7", default-features = false }
 tracing = { version = "0.1", default-features = false }
 tracing-subscriber = { version = "0.3", default-features = false, features = [

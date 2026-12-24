@@ -1,15 +1,16 @@
 use crate::l1::{config::EthereumL1Config, tools, transaction_error::TransactionError};
-use crate::{metrics::Metrics, shared::alloy_tools, signer::Signer};
+use crate::{metrics::Metrics, shared::alloy_tools};
 use alloy::{
     consensus::TxType,
-    network::{Network, ReceiptResponse, TransactionBuilder, TransactionBuilder4844},
+    eips::Encodable2718,
+    network::{
+        EthereumWallet, Network, ReceiptResponse, TransactionBuilder, TransactionBuilder4844,
+    },
     primitives::{B256, FixedBytes},
     providers::{
-        DynProvider, PendingTransactionBuilder, PendingTransactionError, Provider, RootProvider,
-        WatchTxError,
+        DynProvider, PendingTransactionBuilder, PendingTransactionError, Provider, WatchTxError,
     },
     rpc::types::TransactionRequest,
-    transports::TransportErrorKind,
 };
 use alloy_json_rpc::RpcError;
 use anyhow::Error;
@@ -35,11 +36,21 @@ pub enum TxStatus {
     Pending,
 }
 
+/// How the monitoring of a transaction ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxResult {
+    Confirmed,
+    /// Mined, with a failed receipt.
+    Reverted,
+    /// No receipt. If the transaction was sent, the chain may still mine it.
+    NotConfirmed,
+}
+
 /// Receivers returned by `monitor_new_transaction` so the caller can track progress
 /// without coupling the monitor's API to sender types.
 pub struct TxMonitorHandles {
     pub tx_hash_receiver: tokio::sync::oneshot::Receiver<B256>,
-    pub tx_result_receiver: tokio::sync::oneshot::Receiver<bool>,
+    pub tx_result_receiver: tokio::sync::oneshot::Receiver<TxResult>,
 }
 
 #[derive(Debug, Clone)]
@@ -50,7 +61,15 @@ pub struct TransactionMonitorConfig {
     max_attempts_to_wait_tx: u64,
     delay_between_tx_attempts: Duration,
     execution_rpc_urls: Vec<String>,
-    signer: Arc<Signer>,
+    wallet: EthereumWallet,
+}
+
+struct SentTransaction {
+    hash: B256,
+    /// The main node answered with an error. The chain may still mine the transaction: the node
+    /// can time out while it adds the transaction to its pool, and it answers "nonce too low" to
+    /// a repeated request once the transaction is mined.
+    failed: bool,
 }
 
 pub struct TransactionMonitorThread {
@@ -62,7 +81,7 @@ pub struct TransactionMonitorThread {
     chain_id: u64,
     sent_tx_hashes: Vec<FixedBytes<32>>,
     tx_hash_notifier: Option<tokio::sync::oneshot::Sender<B256>>,
-    tx_result_notifier: tokio::sync::oneshot::Sender<bool>,
+    tx_result_notifier: tokio::sync::oneshot::Sender<TxResult>,
 }
 
 //#[derive(Debug)]
@@ -95,7 +114,7 @@ impl TransactionMonitor {
                     config.delay_between_tx_attempts_sec,
                 ),
                 execution_rpc_urls: config.execution_rpc_urls.clone(),
-                signer: config.signer.clone(),
+                wallet: config.signer.wallet()?,
             },
             join_handle: Mutex::new(None),
             error_notification_channel,
@@ -203,7 +222,7 @@ impl TransactionMonitorThread {
         metrics: Arc<Metrics>,
         chain_id: u64,
         tx_hash_notifier: tokio::sync::oneshot::Sender<B256>,
-        tx_result_notifier: tokio::sync::oneshot::Sender<bool>,
+        tx_result_notifier: tokio::sync::oneshot::Sender<TxResult>,
     ) -> Self {
         Self {
             provider,
@@ -223,9 +242,9 @@ impl TransactionMonitorThread {
         })
     }
 
-    fn notify_result(self, success: bool) {
-        if let Err(err) = self.tx_result_notifier.send(success) {
-            debug!("Transaction result ({err}) signal dropped (receiver not listening)");
+    fn notify_result(self, result: TxResult) {
+        if let Err(err) = self.tx_result_notifier.send(result) {
+            debug!("Transaction result ({err:?}) signal dropped (receiver not listening)");
         }
     }
 
@@ -252,7 +271,7 @@ impl TransactionMonitorThread {
         if !matches!(tx.buildable_type(), Some(TxType::Eip1559 | TxType::Eip4844)) {
             self.send_error_signal(TransactionError::UnsupportedTransactionType)
                 .await;
-            self.notify_result(false);
+            self.notify_result(TxResult::NotConfirmed);
             return;
         }
         tx.set_chain_id(self.chain_id);
@@ -286,7 +305,6 @@ impl TransactionMonitorThread {
             max_priority_fee_per_gas += diff;
         }
 
-        let mut root_provider: Option<RootProvider<alloy::network::Ethereum>> = None;
         let mut l1_block_at_send = 0;
 
         self.metrics.inc_batch_proposed();
@@ -306,35 +324,32 @@ impl TransactionMonitorThread {
                     error!("Failed to get L1 block number: {}", e);
                     self.send_error_signal(TransactionError::GetBlockNumberFailed)
                         .await;
-                    self.notify_result(false);
+                    self.notify_result(TxResult::NotConfirmed);
                     return;
                 }
             };
 
-            if sending_attempt > 0 && self.verify_tx_included(sending_attempt).await {
-                self.notify_result(true);
+            let sent = if let Some(sent) = self.send_transaction(tx_clone).await {
+                sent
+            } else if self.sent_tx_hashes.is_empty() {
+                self.notify_result(TxResult::NotConfirmed);
                 return;
-            }
-
-            let pending_tx =
-                if let Some(pending_tx) = self.send_transaction(tx_clone, sending_attempt).await {
-                    pending_tx
-                } else {
-                    self.notify_result(false);
-                    return;
-                };
-
-            let tx_hash = *pending_tx.tx_hash();
-            self.sent_tx_hashes.push(tx_hash);
+            } else {
+                break;
+            };
+            let tx_hash = sent.hash;
 
             // Notify the first tx hash to the caller (fires once, on first send attempt)
             if let Some(notifier) = self.tx_hash_notifier.take() {
                 let _ = notifier.send(tx_hash);
             }
 
-            if root_provider.is_none() {
-                root_provider = Some(pending_tx.provider().clone());
+            if sent.failed {
+                // Not last, because the wait watches the last one and checks the others after it.
+                self.sent_tx_hashes.insert(0, tx_hash);
+                break;
             }
+            self.sent_tx_hashes.push(tx_hash);
 
             info!(
                 "{} tx nonce: {}, attempt: {}, l1_block: {}, hash: {},  max_fee_per_gas: {}, max_priority_fee_per_gas: {}, max_fee_per_blob_gas: {:?}",
@@ -352,16 +367,11 @@ impl TransactionMonitorThread {
                 max_fee_per_blob_gas
             );
 
-            if let Some(confirmed) = self
-                .is_transaction_handled_by_builder(
-                    pending_tx.provider().clone(),
-                    tx_hash,
-                    l1_block_at_send,
-                    sending_attempt,
-                )
+            if let Some(result) = self
+                .is_transaction_handled_by_builder(tx_hash, l1_block_at_send, sending_attempt)
                 .await
             {
-                self.notify_result(confirmed);
+                self.notify_result(result);
                 return;
             }
 
@@ -376,31 +386,17 @@ impl TransactionMonitorThread {
 
         //Wait for transaction result
         let mut wait_attempt = 0;
-        let mut result: Option<bool> = None;
-        if let Some(root_provider) = root_provider {
-            // We can use unwrap since tx_hashes is updated before root_provider
-            let tx_hash = self
-                .sent_tx_hashes
-                .last()
-                .expect("assert: tx_hashes is updated before root_provider");
+        let mut result: Option<TxResult> = None;
+        if let Some(tx_hash) = self.sent_tx_hashes.last() {
             while wait_attempt < self.config.max_attempts_to_wait_tx {
-                if let Some(confirmed) = self
+                result = self
                     .is_transaction_handled_by_builder(
-                        root_provider.clone(),
                         *tx_hash,
                         l1_block_at_send,
                         self.config.max_attempts_to_send_tx,
                     )
-                    .await
-                {
-                    result = Some(confirmed);
-                    break;
-                }
-                if self
-                    .verify_tx_included(wait_attempt + self.config.max_attempts_to_send_tx)
-                    .await
-                {
-                    result = Some(true);
+                    .await;
+                if result.is_some() {
                     break;
                 }
                 warn!("🟣 Transaction watcher timed out without a result. Waiting...");
@@ -409,7 +405,7 @@ impl TransactionMonitorThread {
         }
 
         match result {
-            Some(confirmed) => self.notify_result(confirmed),
+            Some(result) => self.notify_result(result),
             None => {
                 if wait_attempt >= self.config.max_attempts_to_wait_tx {
                     error!(
@@ -421,32 +417,31 @@ impl TransactionMonitorThread {
                     );
                     self.send_error_signal(TransactionError::NotConfirmed).await;
                 }
-                self.notify_result(false);
+                self.notify_result(TxResult::NotConfirmed);
             }
         }
     }
 
-    /// Returns Some(true) if confirmed, Some(false) if failed, None if still pending.
+    /// Returns `None` if the transaction is still pending.
     async fn is_transaction_handled_by_builder(
         &self,
-        root_provider: RootProvider<alloy::network::Ethereum>,
         tx_hash: B256,
         l1_block_at_send: u64,
         sending_attempt: u64,
-    ) -> Option<bool> {
+    ) -> Option<TxResult> {
         loop {
-            let check_tx = PendingTransactionBuilder::new(root_provider.clone(), tx_hash);
+            let check_tx = PendingTransactionBuilder::new(self.provider.root().clone(), tx_hash);
             let tx_status = self.wait_for_tx_receipt(check_tx, sending_attempt).await;
             match tx_status {
-                TxStatus::Confirmed => return Some(true),
+                TxStatus::Confirmed => return Some(TxResult::Confirmed),
                 TxStatus::Failed(err_str) => {
                     if let Some(error) = tools::convert_error_payload(&err_str) {
                         self.send_error_signal(error).await;
-                        return Some(false);
+                        return Some(TxResult::Reverted);
                     }
                     self.send_error_signal(TransactionError::TransactionReverted)
                         .await;
-                    return Some(false);
+                    return Some(TxResult::Reverted);
                 }
                 TxStatus::Pending => {} // Continue with retry attempts
             }
@@ -458,7 +453,7 @@ impl TransactionMonitorThread {
                     error!("Failed to get L1 block number: {}", e);
                     self.send_error_signal(TransactionError::GetBlockNumberFailed)
                         .await;
-                    return Some(false);
+                    return Some(TxResult::NotConfirmed);
                 }
             };
             if current_l1_height != l1_block_at_send {
@@ -473,35 +468,57 @@ impl TransactionMonitorThread {
         None
     }
 
-    async fn send_transaction(
-        &self,
-        tx: TransactionRequest,
-        sending_attempt: u64,
-    ) -> Option<PendingTransactionBuilder<alloy::network::Ethereum>> {
-        match self.provider.send_transaction(tx.clone()).await {
-            Ok(pending_tx) => {
-                self.propagate_transaction_to_other_backup_nodes(tx).await;
-                Some(pending_tx)
-            }
+    /// Signs once and sends the same bytes to every node. A remote signer may return a
+    /// different valid signature, and so a different hash, each time it signs.
+    ///
+    /// Returns `None` if there is nothing to watch: signing failed, or the error for the first
+    /// transaction has a [`TransactionError`] of its own.
+    async fn send_transaction(&self, tx: TransactionRequest) -> Option<SentTransaction> {
+        let signed = match tx.build(&self.config.wallet).await {
+            Ok(signed) => signed,
             Err(e) => {
-                self.handle_rpc_error(e, sending_attempt).await;
-                None
+                error!("Failed to sign transaction: {e}");
+                if self.sent_tx_hashes.is_empty() {
+                    self.send_error_signal(TransactionError::BuildFailed).await;
+                }
+                return None;
             }
+        };
+        let hash = *signed.tx_hash();
+        let signed = signed.encoded_2718();
+        match self.provider.send_raw_transaction(&signed).await {
+            Ok(_) => {}
+            Err(RpcError::ErrorResp(e)) if !is_already_known(&e.message) => {
+                if self.sent_tx_hashes.is_empty()
+                    && let Some(error) = tools::convert_error_payload(&e.message)
+                {
+                    error!("Failed to send transaction: {}", error);
+                    self.send_error_signal(error).await;
+                    return None;
+                }
+                warn!("L1 RPC error for transaction {hash}, waiting for a receipt: {e}");
+                return Some(SentTransaction { hash, failed: true });
+            }
+            Err(e) => warn!("No usable answer for transaction {hash}, watching it: {e}"),
         }
+        self.propagate_transaction_to_other_backup_nodes(&signed)
+            .await;
+        Some(SentTransaction {
+            hash,
+            failed: false,
+        })
     }
 
     /// Recreates each backup node every time to avoid connection issues
-    async fn propagate_transaction_to_other_backup_nodes(&self, tx: TransactionRequest) {
+    async fn propagate_transaction_to_other_backup_nodes(&self, signed: &[u8]) {
         // Skip the first RPC URL since it is the main one
         for url in self.config.execution_rpc_urls.iter().skip(1) {
-            let provider = alloy_tools::construct_alloy_provider(&self.config.signer, url).await;
+            let provider = alloy_tools::create_alloy_provider_without_wallet(url).await;
             match provider {
                 Ok(provider) => {
-                    let tx = provider.send_transaction(tx.clone()).await;
+                    let tx = provider.send_raw_transaction(signed).await;
                     if let Err(e) = tx {
-                        if e.to_string().contains("AlreadyKnown")
-                            || e.to_string().to_lowercase().contains("already known")
-                        {
+                        if is_already_known(&e.to_string()) {
                             debug!("Transaction already known to backup node {}", url);
                         } else {
                             warn!("Failed to send transaction to backup node {}: {}", url, e);
@@ -520,55 +537,26 @@ impl TransactionMonitorThread {
         }
     }
 
-    async fn handle_rpc_error(&self, e: RpcError<TransportErrorKind>, sending_attempt: u64) {
-        if let RpcError::ErrorResp(err) = &e {
-            if err.message.contains("nonce too low") {
-                if !self.verify_tx_included(sending_attempt).await {
-                    self.send_error_signal(TransactionError::TransactionReverted)
-                        .await;
-                }
-                return;
-            } else if let Some(error) = tools::convert_error_payload(&err.message) {
-                error!("Failed to send transaction: {}", error);
-                self.send_error_signal(error).await;
-                return;
-            }
-        }
-
-        // TODO if it is not revert then rebuild rpc client and retry on rpc error
-        error!("Failed to send transaction: {}", e);
-        self.send_error_signal(TransactionError::TransactionReverted)
-            .await;
-    }
-
     async fn send_error_signal(&self, error: TransactionError) {
         if let Err(e) = self.error_notification_channel.send(error).await {
             error!("Failed to send transaction error signal: {}", e);
         }
     }
 
-    async fn verify_tx_included(&self, sending_attempt: u64) -> bool {
+    /// Looks for a receipt of any sent transaction. They share a nonce, so the chain mines at
+    /// most one of them, and it may be an earlier one than the one being watched.
+    async fn check_sent_transactions(&self, sending_attempt: u64) -> TxStatus {
         for tx_hash in self.sent_tx_hashes.iter() {
-            let tx = self.provider.get_transaction_by_hash(*tx_hash).await;
-            if let Ok(Some(tx)) = tx
-                && let Some(block_number) = tx.block_number
-            {
-                info!(
-                    "✅ Transaction {} confirmed in block {} by checking its hash",
-                    tx_hash, block_number
-                );
-                self.metrics.observe_batch_propose_tries(sending_attempt);
-                self.metrics.inc_batch_confirmed();
-                return true;
+            if let Ok(Some(receipt)) = self.provider.get_transaction_receipt(*tx_hash).await {
+                return self.tx_status(&receipt, sending_attempt).await;
             }
         }
 
-        let warning = format!(
+        warn!(
             "Transaction not found, checked hashes: {:?}",
             self.sent_tx_hashes
         );
-        warn!("{}", warning);
-        false
+        TxStatus::Pending
     }
 
     async fn wait_for_tx_receipt<N: Network>(
@@ -583,52 +571,45 @@ impl TransactionMonitorThread {
             .await;
 
         match receipt {
-            Ok(receipt) => {
-                if receipt.status() {
-                    let block_number = if let Some(block_number) = receipt.block_number() {
-                        block_number
-                    } else {
-                        warn!("Block number not found for transaction {}", tx_hash);
-                        0
-                    };
-
-                    info!(
-                        "✅ Transaction {} confirmed in block {}",
-                        tx_hash, block_number
-                    );
-                    self.metrics.observe_batch_propose_tries(sending_attempt);
-                    self.metrics.inc_batch_confirmed();
-                    TxStatus::Confirmed
-                } else if let Some(block_number) = receipt.block_number() {
-                    let revert_reason = crate::shared::alloy_tools::check_for_revert_reason(
-                        &self.provider,
-                        tx_hash,
-                        block_number,
-                    )
-                    .await;
-                    error!("Transaction {} reverted: {}", tx_hash, revert_reason);
-                    TxStatus::Failed(revert_reason)
-                } else {
-                    let error_msg =
-                        format!("Transaction {tx_hash} failed, but block number not found");
-                    error!("{}", error_msg);
-                    TxStatus::Failed(error_msg)
-                }
+            Ok(receipt) => return self.tx_status(&receipt, sending_attempt).await,
+            Err(PendingTransactionError::TxWatcher(WatchTxError::Timeout)) => {
+                debug!("Transaction watcher timeout");
             }
-            Err(e) => match e {
-                PendingTransactionError::TxWatcher(WatchTxError::Timeout) => {
-                    debug!("Transaction watcher timeout");
-                    TxStatus::Pending
-                }
-                _ => {
-                    if self.verify_tx_included(sending_attempt).await {
-                        debug!("Transaction included even though got response from the RPC: {e}");
-                        return TxStatus::Confirmed;
-                    }
-                    error!("Error checking transaction {}: {:?}", tx_hash, e);
-                    TxStatus::Pending
-                }
-            },
+            Err(e) => error!("Error checking transaction {}: {:?}", tx_hash, e),
+        }
+        self.check_sent_transactions(sending_attempt).await
+    }
+
+    async fn tx_status(&self, receipt: &impl ReceiptResponse, sending_attempt: u64) -> TxStatus {
+        let tx_hash = receipt.transaction_hash();
+        if receipt.status() {
+            let block_number = if let Some(block_number) = receipt.block_number() {
+                block_number
+            } else {
+                warn!("Block number not found for transaction {}", tx_hash);
+                0
+            };
+
+            info!(
+                "✅ Transaction {} confirmed in block {}",
+                tx_hash, block_number
+            );
+            self.metrics.observe_batch_propose_tries(sending_attempt);
+            self.metrics.inc_batch_confirmed();
+            TxStatus::Confirmed
+        } else if let Some(block_number) = receipt.block_number() {
+            let revert_reason = crate::shared::alloy_tools::check_for_revert_reason(
+                &self.provider,
+                tx_hash,
+                block_number,
+            )
+            .await;
+            error!("Transaction {} reverted: {}", tx_hash, revert_reason);
+            TxStatus::Failed(revert_reason)
+        } else {
+            let error_msg = format!("Transaction {tx_hash} failed, but block number not found");
+            error!("{}", error_msg);
+            TxStatus::Failed(error_msg)
         }
     }
 
@@ -654,5 +635,396 @@ impl TransactionMonitorThread {
             tx.gas,
             tx.nonce,
         );
+    }
+}
+
+fn is_already_known(error: &str) -> bool {
+    error.contains("AlreadyKnown") || error.to_lowercase().contains("already known")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TransactionMonitor, TxResult};
+    use crate::{
+        l1::{config::EthereumL1Config, transaction_error::TransactionError},
+        metrics::Metrics,
+        shared::alloy_tools::construct_alloy_provider,
+        signer::{
+            create_signer,
+            tls_fake::{Behavior, FakeSigner, test_address},
+        },
+    };
+    use alloy::{
+        consensus::{TxEnvelope, transaction::Recovered},
+        eips::Decodable2718,
+        network::TransactionBuilder,
+        primitives::{Address, B256, Bytes},
+        rpc::types::{Transaction, TransactionInfo, TransactionRequest},
+    };
+    use serde_json::{Value, json};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    };
+    use std::time::{Duration, Instant};
+
+    const PRIMARY: usize = 0;
+    const BACKUP: usize = 1;
+
+    /// The raw transactions that the L1 nodes received, with the node that received each.
+    type Sent = Arc<Mutex<Vec<(usize, Bytes)>>>;
+
+    /// Whether the chain mined a transaction, and the status of its receipt.
+    type Mined = Option<bool>;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Answer {
+        Accepts,
+        /// The response arrives truncated.
+        LosesResponse,
+        /// Whether the chain mines the transaction is up to the test.
+        Error(i64, &'static str),
+    }
+
+    const TIMED_OUT: Answer = Answer::Error(-32002, "request timed out");
+    /// What a node answers when alloy sends the request again after a WebSocket reconnect, while
+    /// the transaction is in the pool.
+    const ALREADY_KNOWN: Answer = Answer::Error(-32000, "already known");
+    /// The answer to the same repeated request once the transaction is mined, and also when
+    /// another transaction took the nonce.
+    const NONCE_TOO_LOW: Answer = Answer::Error(-32000, "nonce too low: next nonce 7, tx nonce 6");
+
+    fn hash_of(raw: &Bytes) -> B256 {
+        *TxEnvelope::decode_2718_exact(raw).unwrap().tx_hash()
+    }
+
+    fn mined_transaction(raw: &Bytes) -> Value {
+        let tx = TxEnvelope::decode_2718_exact(raw).unwrap();
+        let info = TransactionInfo {
+            hash: Some(*tx.tx_hash()),
+            index: Some(0),
+            block_hash: Some(B256::repeat_byte(9)),
+            block_number: Some(7),
+            base_fee: Some(1),
+            ..Default::default()
+        };
+        let tx = Recovered::new_unchecked(tx, test_address());
+        serde_json::to_value(Transaction::from_transaction(tx, info)).unwrap()
+    }
+
+    fn receipt(hash: B256, status: bool) -> Value {
+        json!({
+            "transactionHash": hash,
+            "transactionIndex": "0x0",
+            "blockHash": B256::repeat_byte(9),
+            "blockNumber": "0x7",
+            "from": test_address(),
+            "to": Address::repeat_byte(0xbb),
+            "gasUsed": "0x5208",
+            "cumulativeGasUsed": "0x5208",
+            "effectiveGasPrice": "0x2",
+            "status": if status { "0x1" } else { "0x0" },
+            "type": "0x2",
+            "logs": [],
+            "logsBloom": format!("0x{}", "00".repeat(256)),
+        })
+    }
+
+    /// An L1 node that answers the raw transactions it receives with `answers`, in order, and
+    /// accepts any further ones. `mined` gets the received transactions and the index of one.
+    /// The node knows only mined transactions by hash, like a node behind a load balancer that
+    /// did not get the transaction itself.
+    async fn start_node(
+        node: usize,
+        sent: Sent,
+        answers: &'static [Answer],
+        mined: impl Fn(&[(usize, Bytes)], usize) -> Mined + Send + Sync + 'static,
+    ) -> (mockito::ServerGuard, mockito::Mock) {
+        let block = AtomicU64::new(1);
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/")
+            .with_header("content-type", "application/json")
+            .with_body_from_request(move |request| {
+                let body: Value = serde_json::from_slice(request.body().unwrap()).unwrap();
+                let param = body["params"][0].clone();
+                let mut sent = sent.lock().unwrap();
+                let mined_as = |param: Value| {
+                    let hash: B256 = serde_json::from_value(param).unwrap();
+                    let index = sent.iter().position(|(_, raw)| hash_of(raw) == hash)?;
+                    mined(&sent, index).map(|status| (&sent[index].1, status))
+                };
+                let mut answer = Answer::Accepts;
+                let result = match body["method"].as_str().unwrap() {
+                    "eth_blockNumber" => {
+                        json!(format!("{:#x}", block.fetch_add(1, Ordering::SeqCst)))
+                    }
+                    "eth_sendRawTransaction" => {
+                        let raw: Bytes = serde_json::from_value(param).unwrap();
+                        let hash = hash_of(&raw);
+                        let received = sent.iter().filter(|(to, _)| *to == node).count();
+                        answer = answers.get(received).copied().unwrap_or(Answer::Accepts);
+                        sent.push((node, raw));
+                        json!(hash)
+                    }
+                    "eth_getTransactionByHash" => {
+                        mined_as(param).map_or(Value::Null, |(raw, _)| mined_transaction(raw))
+                    }
+                    "eth_getTransactionReceipt" => mined_as(param)
+                        .map_or(Value::Null, |(raw, status)| receipt(hash_of(raw), status)),
+                    _ => Value::Null,
+                };
+                let respond = |member: &str, value: Value| {
+                    serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": body["id"], member: value}))
+                        .unwrap()
+                };
+                match answer {
+                    Answer::Accepts => respond("result", result),
+                    Answer::LosesResponse => respond("result", result)[..20].to_vec(),
+                    Answer::Error(code, message) => {
+                        respond("error", json!({"code": code, "message": message}))
+                    }
+                }
+            })
+            .create_async()
+            .await;
+        (server, mock)
+    }
+
+    struct Outcome {
+        watched: Option<B256>,
+        result: TxResult,
+        error: Option<TransactionError>,
+    }
+
+    async fn monitor_one(
+        remote: &FakeSigner,
+        execution_rpc_urls: Vec<String>,
+        max_attempts_to_send_tx: u64,
+    ) -> Outcome {
+        let signer = create_signer(Some(remote.url.clone()), None, None, Some(test_address()))
+            .await
+            .unwrap();
+        let provider = construct_alloy_provider(&signer, &execution_rpc_urls[0])
+            .await
+            .unwrap();
+        let config = EthereumL1Config {
+            execution_rpc_urls,
+            consensus_rpc_url: String::new(),
+            consensus_rpc_timeout: Duration::from_secs(1),
+            blob_indexer_url: None,
+            min_priority_fee_per_gas_wei: 1,
+            tx_fees_increase_percentage: 0,
+            slot_duration_sec: 12,
+            slots_per_epoch: 32,
+            preconf_heartbeat_ms: 2000,
+            max_attempts_to_send_tx,
+            max_attempts_to_wait_tx: 3,
+            delay_between_tx_attempts_sec: 1,
+            signer,
+            preconfer_address: Some(test_address()),
+            extra_gas_percentage: 0,
+        };
+        let (errors_sender, mut errors) = tokio::sync::mpsc::channel(8);
+        let monitor = TransactionMonitor::new(
+            provider,
+            &config,
+            errors_sender,
+            Arc::new(Metrics::new()),
+            1,
+        )
+        .await
+        .unwrap();
+        let tx = TransactionRequest::default()
+            .with_from(test_address())
+            .with_to(Address::repeat_byte(0xbb))
+            .with_gas_limit(40_000)
+            .with_max_fee_per_gas(100)
+            .with_max_priority_fee_per_gas(2)
+            .with_input(Bytes::from_static(&[0x12, 0x34]));
+
+        let handles = monitor.monitor_new_transaction(tx, 6).await.unwrap();
+        Outcome {
+            watched: handles.tx_hash_receiver.await.ok(),
+            result: handles.tx_result_receiver.await.unwrap(),
+            error: errors.try_recv().ok(),
+        }
+    }
+
+    /// A remote signer whose signatures differ on every call gets one request per fee version, and
+    /// every L1 node receives the transaction it signed, so the monitor watches the hash that the
+    /// chain mines whichever node it came through.
+    #[tokio::test]
+    async fn every_node_receives_the_one_signed_transaction() {
+        let remote = FakeSigner::start_web3signer(Behavior::Randomized).await;
+        let sent = Sent::default();
+        let mined_by_backup = |sent: &[(usize, Bytes)], index: usize| {
+            let raw = &sent[index].1;
+            sent.contains(&(BACKUP, raw.clone())).then_some(true)
+        };
+        let (primary, _primary_mock) =
+            start_node(PRIMARY, sent.clone(), &[], mined_by_backup).await;
+        let (backup, _backup_mock) = start_node(BACKUP, sent.clone(), &[], mined_by_backup).await;
+
+        let outcome = monitor_one(&remote, vec![primary.url(), backup.url()], 1).await;
+
+        let sent = sent.lock().unwrap().clone();
+        let nodes: Vec<usize> = sent.iter().map(|(node, _)| *node).collect();
+        assert_eq!(nodes, vec![PRIMARY, BACKUP]);
+        assert_eq!(sent[0].1, sent[1].1);
+        assert_eq!(outcome.watched, Some(hash_of(&sent[0].1)));
+        assert_eq!(outcome.result, TxResult::Confirmed);
+        assert!(outcome.error.is_none());
+        assert_eq!(remote.sign_requests(), 1);
+    }
+
+    /// Monitors one transaction, sent up to three times, against one L1 node. `mined` gets the
+    /// number of signatures requested so far and the index of a transaction the node received.
+    /// Returns the outcome and the hashes of the received transactions.
+    async fn monitor_with(
+        behavior: Behavior,
+        answers: &'static [Answer],
+        mined: impl Fn(usize, usize) -> Mined + Send + Sync + 'static,
+    ) -> (Outcome, Vec<B256>) {
+        let remote = Arc::new(FakeSigner::start_web3signer(behavior).await);
+        let sent = Sent::default();
+        let signer = remote.clone();
+        let (node, _mock) = start_node(PRIMARY, sent.clone(), answers, move |_, index| {
+            mined(signer.sign_requests(), index)
+        })
+        .await;
+
+        let outcome = monitor_one(&remote, vec![node.url()], 3).await;
+        let sent = sent.lock().unwrap();
+        (outcome, sent.iter().map(|(_, raw)| hash_of(raw)).collect())
+    }
+
+    fn assert_reverted(outcome: &Outcome) {
+        assert_eq!(outcome.result, TxResult::Reverted);
+        assert!(matches!(
+            outcome.error,
+            Some(TransactionError::TransactionReverted)
+        ));
+    }
+
+    #[tokio::test]
+    async fn confirms_the_sent_transaction_when_the_signer_refuses_its_replacement() {
+        let (outcome, received) = monitor_with(Behavior::RefusesAfterFirst, &[], |signed, _| {
+            (signed == 2).then_some(true)
+        })
+        .await;
+        assert_eq!(received.len(), 1);
+        assert_eq!(outcome.watched, Some(received[0]));
+        assert_eq!(outcome.result, TxResult::Confirmed);
+        assert!(outcome.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn reports_the_receipt_of_the_first_transaction_when_the_node_refuses_the_third() {
+        const ANSWERS: &[Answer] = &[Answer::Accepts, Answer::Accepts, NONCE_TOO_LOW];
+        for status in [true, false] {
+            let (outcome, received) = monitor_with(Behavior::Honest, ANSWERS, move |signed, i| {
+                (signed == 3 && i == 0).then_some(status)
+            })
+            .await;
+            assert_eq!(received.len(), 3);
+            if status {
+                assert_eq!(outcome.result, TxResult::Confirmed);
+                assert!(outcome.error.is_none());
+            } else {
+                assert_reverted(&outcome);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn reports_the_receipt_of_the_first_transaction_mined_after_its_replacement() {
+        for status in [true, false] {
+            let (outcome, received) = monitor_with(Behavior::Honest, &[], move |signed, i| {
+                (signed == 2 && i == 0).then_some(status)
+            })
+            .await;
+            assert_eq!(received.len(), 2);
+            if status {
+                assert_eq!(outcome.result, TxResult::Confirmed);
+                assert!(outcome.error.is_none());
+            } else {
+                assert_reverted(&outcome);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn confirms_a_transaction_that_the_node_took_without_a_usable_answer() {
+        const CASES: [&[Answer]; 7] = [
+            &[Answer::LosesResponse],
+            &[TIMED_OUT],
+            &[ALREADY_KNOWN],
+            &[NONCE_TOO_LOW],
+            &[Answer::Accepts, Answer::LosesResponse],
+            &[Answer::Accepts, TIMED_OUT],
+            &[Answer::Accepts, ALREADY_KNOWN],
+        ];
+        for answers in CASES {
+            let last = answers.len() - 1;
+            let (outcome, received) = monitor_with(Behavior::Honest, answers, move |_, i| {
+                (i == last).then_some(true)
+            })
+            .await;
+            assert_eq!(outcome.watched, Some(received[0]), "{answers:?}");
+            assert_eq!(received.len(), answers.len(), "{answers:?}");
+            assert_eq!(outcome.result, TxResult::Confirmed, "{answers:?}");
+            assert!(outcome.error.is_none(), "{answers:?}");
+        }
+    }
+
+    /// The monitor waits 1 s per round, so the first round ends before the chain mines. Until then
+    /// the node does not know the transaction, which does not prove that it cannot land.
+    #[tokio::test]
+    async fn confirms_a_timed_out_transaction_that_the_node_does_not_know_after_the_first_wait() {
+        let start = Instant::now();
+        let (outcome, _) = monitor_with(Behavior::Honest, &[TIMED_OUT], move |_, _| {
+            (start.elapsed() > Duration::from_millis(1600)).then_some(true)
+        })
+        .await;
+        assert_eq!(outcome.result, TxResult::Confirmed);
+        assert!(outcome.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn reports_an_error_when_another_transaction_took_the_nonce() {
+        let (outcome, received) =
+            monitor_with(Behavior::Honest, &[NONCE_TOO_LOW], |_, _| None).await;
+        assert_eq!(received.len(), 1);
+        assert_eq!(outcome.result, TxResult::NotConfirmed);
+        assert!(matches!(
+            outcome.error,
+            Some(TransactionError::NotConfirmed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn reports_insufficient_funds_for_the_first_transaction() {
+        const ANSWERS: &[Answer] = &[Answer::Error(
+            -32000,
+            "insufficient funds for gas * price + value",
+        )];
+        let (outcome, received) = monitor_with(Behavior::Honest, ANSWERS, |_, _| None).await;
+        assert_eq!(received.len(), 1);
+        assert_eq!(outcome.watched, None);
+        assert_eq!(outcome.result, TxResult::NotConfirmed);
+        assert!(matches!(
+            outcome.error,
+            Some(TransactionError::InsufficientFunds)
+        ));
+    }
+
+    #[tokio::test]
+    async fn reports_an_error_when_the_first_signature_is_refused() {
+        let (outcome, received) = monitor_with(Behavior::FailsOnce(-32011), &[], |_, _| None).await;
+        assert!(received.is_empty());
+        assert_eq!(outcome.watched, None);
+        assert_eq!(outcome.result, TxResult::NotConfirmed);
+        assert!(matches!(outcome.error, Some(TransactionError::BuildFailed)));
     }
 }

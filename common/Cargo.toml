@@ -46,7 +46,10 @@ tracing-subscriber = { workspace = true }
 [dev-dependencies]
 alloy = { workspace = true, features = ["arbitrary"] }
 mockito = { workspace = true }
+rcgen = { workspace = true }
+rustls = { workspace = true }
 tokio = { workspace = true, features = ["full", "test-util"] }
+tokio-rustls = { workspace = true }
 
 [lints]
 workspace = true
