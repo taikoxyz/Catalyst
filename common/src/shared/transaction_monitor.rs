@@ -681,11 +681,11 @@ mod tests {
         },
     };
     use alloy::{
-        consensus::TxEnvelope,
+        consensus::{TxEnvelope, transaction::Recovered},
         eips::Decodable2718,
         network::TransactionBuilder,
         primitives::{Address, B256, Bytes},
-        rpc::types::TransactionRequest,
+        rpc::types::{Transaction, TransactionInfo, TransactionRequest},
     };
     use serde_json::{Value, json};
     use std::sync::{
@@ -700,11 +700,38 @@ mod tests {
     /// The raw transactions that the L1 nodes received, with the node that received each.
     type Sent = Arc<Mutex<Vec<(usize, Bytes)>>>;
 
+    /// Whether the chain mined a transaction, and the status of its receipt.
+    type Mined = Option<bool>;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Answer {
+        Accepts,
+        Refuses,
+        /// Accepts the transaction, but the response arrives truncated.
+        LosesResponse,
+        /// What a node answers when alloy sends the request again after a WebSocket reconnect.
+        AlreadyKnown,
+    }
+
     fn hash_of(raw: &Bytes) -> B256 {
         *TxEnvelope::decode_2718_exact(raw).unwrap().tx_hash()
     }
 
-    fn receipt(hash: B256) -> Value {
+    fn mined_transaction(raw: &Bytes) -> Value {
+        let tx = TxEnvelope::decode_2718_exact(raw).unwrap();
+        let info = TransactionInfo {
+            hash: Some(*tx.tx_hash()),
+            index: Some(0),
+            block_hash: Some(B256::repeat_byte(9)),
+            block_number: Some(7),
+            base_fee: Some(1),
+            ..Default::default()
+        };
+        let tx = Recovered::new_unchecked(tx, test_address());
+        serde_json::to_value(Transaction::from_transaction(tx, info)).unwrap()
+    }
+
+    fn receipt(hash: B256, status: bool) -> Value {
         json!({
             "transactionHash": hash,
             "transactionIndex": "0x0",
@@ -715,20 +742,20 @@ mod tests {
             "gasUsed": "0x5208",
             "cumulativeGasUsed": "0x5208",
             "effectiveGasPrice": "0x2",
-            "status": "0x1",
+            "status": if status { "0x1" } else { "0x0" },
             "type": "0x2",
             "logs": [],
             "logsBloom": format!("0x{}", "00".repeat(256)),
         })
     }
 
-    /// An L1 node. It takes the first `accepts` raw transactions and refuses the next ones, and
-    /// `mined` decides whether the chain mined a transaction that it knows.
+    /// An L1 node that answers the raw transactions it receives with `answers`, in order, and
+    /// accepts any further ones. `mined` gets the received transactions and the index of one.
     async fn start_node(
         node: usize,
         sent: Sent,
-        accepts: usize,
-        mined: impl Fn(&[(usize, Bytes)], B256) -> bool + Send + Sync + 'static,
+        answers: &'static [Answer],
+        mined: impl Fn(&[(usize, Bytes)], usize) -> Mined + Send + Sync + 'static,
     ) -> (mockito::ServerGuard, mockito::Mock) {
         let block = AtomicU64::new(1);
         let mut server = mockito::Server::new_async().await;
@@ -739,6 +766,12 @@ mod tests {
                 let body: Value = serde_json::from_slice(request.body().unwrap()).unwrap();
                 let param = body["params"][0].clone();
                 let mut sent = sent.lock().unwrap();
+                let mined_as = |param: Value| {
+                    let hash: B256 = serde_json::from_value(param).unwrap();
+                    let index = sent.iter().position(|(_, raw)| hash_of(raw) == hash)?;
+                    mined(&sent, index).map(|status| (&sent[index].1, status))
+                };
+                let mut answer = Answer::Accepts;
                 let result = match body["method"].as_str().unwrap() {
                     "eth_blockNumber" => {
                         json!(format!("{:#x}", block.fetch_add(1, Ordering::SeqCst)))
@@ -746,28 +779,29 @@ mod tests {
                     "eth_sendRawTransaction" => {
                         let raw: Bytes = serde_json::from_value(param).unwrap();
                         let hash = hash_of(&raw);
+                        let received = sent.iter().filter(|(to, _)| *to == node).count();
+                        answer = answers.get(received).copied().unwrap_or(Answer::Accepts);
                         sent.push((node, raw));
-                        if sent.iter().filter(|(to, _)| *to == node).count() > accepts {
-                            let error = json!({"code": -32000, "message": "unavailable"});
-                            return serde_json::to_vec(
-                                &json!({"jsonrpc": "2.0", "id": body["id"], "error": error}),
-                            )
-                            .unwrap();
-                        }
                         json!(hash)
                     }
-                    "eth_getTransactionReceipt" => {
-                        let hash: B256 = serde_json::from_value(param).unwrap();
-                        if mined(&sent, hash) {
-                            receipt(hash)
-                        } else {
-                            Value::Null
-                        }
+                    "eth_getTransactionByHash" => {
+                        mined_as(param).map_or(Value::Null, |(raw, _)| mined_transaction(raw))
                     }
+                    "eth_getTransactionReceipt" => mined_as(param)
+                        .map_or(Value::Null, |(raw, status)| receipt(hash_of(raw), status)),
                     _ => Value::Null,
                 };
-                serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": body["id"], "result": result}))
-                    .unwrap()
+                let respond = |member: &str, value: Value| {
+                    serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": body["id"], member: value}))
+                        .unwrap()
+                };
+                let error = |message| json!({"code": -32000, "message": message});
+                match answer {
+                    Answer::Accepts => respond("result", result),
+                    Answer::Refuses => respond("error", error("unavailable")),
+                    Answer::LosesResponse => respond("result", result)[..20].to_vec(),
+                    Answer::AlreadyKnown => respond("error", error("already known")),
+                }
             })
             .create_async()
             .await;
@@ -841,14 +875,13 @@ mod tests {
     async fn every_node_receives_the_one_signed_transaction() {
         let remote = FakeSigner::start_web3signer(Behavior::Randomized).await;
         let sent = Sent::default();
-        let mined_by_backup = |sent: &[(usize, Bytes)], hash| {
-            sent.iter()
-                .any(|(node, raw)| *node == BACKUP && hash_of(raw) == hash)
+        let mined_by_backup = |sent: &[(usize, Bytes)], index: usize| {
+            let raw = &sent[index].1;
+            sent.contains(&(BACKUP, raw.clone())).then_some(true)
         };
         let (primary, _primary_mock) =
-            start_node(PRIMARY, sent.clone(), usize::MAX, mined_by_backup).await;
-        let (backup, _backup_mock) =
-            start_node(BACKUP, sent.clone(), usize::MAX, mined_by_backup).await;
+            start_node(PRIMARY, sent.clone(), &[], mined_by_backup).await;
+        let (backup, _backup_mock) = start_node(BACKUP, sent.clone(), &[], mined_by_backup).await;
 
         let outcome = monitor_one(&remote, vec![primary.url(), backup.url()], 1).await;
 
@@ -862,54 +895,117 @@ mod tests {
         assert_eq!(remote.sign_requests(), 1);
     }
 
-    /// The chain mines the first transaction only once the monitor asked for the signature of its
-    /// replacement. Returns the number of raw transactions that the node received.
-    async fn confirms_first_after_failed_replacement(behavior: Behavior, accepts: usize) -> usize {
+    /// Monitors one transaction, sent up to three times, against one L1 node. `mined` gets the
+    /// number of signatures requested so far and the index of a transaction the node received.
+    /// Returns the outcome and the hashes of the received transactions.
+    async fn monitor_with(
+        behavior: Behavior,
+        answers: &'static [Answer],
+        mined: impl Fn(usize, usize) -> Mined + Send + Sync + 'static,
+    ) -> (Outcome, Vec<B256>) {
         let remote = Arc::new(FakeSigner::start_web3signer(behavior).await);
         let sent = Sent::default();
         let signer = remote.clone();
-        let (node, _mock) = start_node(PRIMARY, sent.clone(), accepts, move |sent, hash| {
-            signer.sign_requests() == 2 && hash_of(&sent[0].1) == hash
+        let (node, _mock) = start_node(PRIMARY, sent.clone(), answers, move |_, index| {
+            mined(signer.sign_requests(), index)
         })
         .await;
 
         let outcome = monitor_one(&remote, vec![node.url()], 3).await;
-
-        let sent = sent.lock().unwrap().clone();
-        assert_eq!(outcome.watched, Some(hash_of(&sent[0].1)));
-        assert!(outcome.confirmed);
-        assert!(outcome.error.is_none());
-        assert_eq!(remote.sign_requests(), 2);
-        sent.len()
+        let sent = sent.lock().unwrap();
+        (outcome, sent.iter().map(|(_, raw)| hash_of(raw)).collect())
     }
 
-    #[tokio::test]
-    async fn confirms_the_sent_transaction_when_the_signer_refuses_its_replacement() {
-        let received =
-            confirms_first_after_failed_replacement(Behavior::RefusesAfterFirst, usize::MAX).await;
-        assert_eq!(received, 1);
-    }
-
-    #[tokio::test]
-    async fn confirms_the_sent_transaction_when_the_node_refuses_its_replacement() {
-        let received = confirms_first_after_failed_replacement(Behavior::Honest, 1).await;
-        assert_eq!(received, 2);
-    }
-
-    #[tokio::test]
-    async fn reports_an_error_when_the_first_signature_is_refused() {
-        let remote = FakeSigner::start_web3signer(Behavior::FailsOnce(-32011)).await;
-        let sent = Sent::default();
-        let (node, _mock) = start_node(PRIMARY, sent.clone(), usize::MAX, |_, _| false).await;
-
-        let outcome = monitor_one(&remote, vec![node.url()], 3).await;
-
-        assert!(sent.lock().unwrap().is_empty());
-        assert_eq!(outcome.watched, None);
+    fn assert_reverted(outcome: &Outcome) {
         assert!(!outcome.confirmed);
         assert!(matches!(
             outcome.error,
             Some(TransactionError::TransactionReverted)
         ));
+    }
+
+    #[tokio::test]
+    async fn confirms_the_sent_transaction_when_the_signer_refuses_its_replacement() {
+        let (outcome, received) = monitor_with(Behavior::RefusesAfterFirst, &[], |signed, _| {
+            (signed == 2).then_some(true)
+        })
+        .await;
+        assert_eq!(received.len(), 1);
+        assert_eq!(outcome.watched, Some(received[0]));
+        assert!(outcome.confirmed);
+        assert!(outcome.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn reports_the_receipt_of_the_first_transaction_when_the_node_refuses_the_third() {
+        const ANSWERS: &[Answer] = &[Answer::Accepts, Answer::Accepts, Answer::Refuses];
+        for status in [true, false] {
+            let (outcome, received) = monitor_with(Behavior::Honest, ANSWERS, move |signed, i| {
+                (signed == 3 && i == 0).then_some(status)
+            })
+            .await;
+            assert_eq!(received.len(), 3);
+            if status {
+                assert!(outcome.confirmed);
+                assert!(outcome.error.is_none());
+            } else {
+                assert_reverted(&outcome);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn reports_the_receipt_of_the_first_transaction_mined_after_its_replacement() {
+        for status in [true, false] {
+            let (outcome, received) = monitor_with(Behavior::Honest, &[], move |signed, i| {
+                (signed == 2 && i == 0).then_some(status)
+            })
+            .await;
+            assert_eq!(received.len(), 2);
+            if status {
+                assert!(outcome.confirmed);
+                assert!(outcome.error.is_none());
+            } else {
+                assert_reverted(&outcome);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn confirms_a_transaction_that_the_node_took_without_a_usable_answer() {
+        const CASES: [&[Answer]; 4] = [
+            &[Answer::LosesResponse],
+            &[Answer::AlreadyKnown],
+            &[Answer::Accepts, Answer::LosesResponse],
+            &[Answer::Accepts, Answer::AlreadyKnown],
+        ];
+        for answers in CASES {
+            let last = answers.len() - 1;
+            let (outcome, received) = monitor_with(Behavior::Honest, answers, move |_, i| {
+                (i == last).then_some(true)
+            })
+            .await;
+            assert_eq!(outcome.watched, Some(received[0]), "{answers:?}");
+            assert_eq!(received.len(), answers.len(), "{answers:?}");
+            assert!(outcome.confirmed, "{answers:?}");
+            assert!(outcome.error.is_none(), "{answers:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn reports_an_error_when_the_first_signature_is_refused() {
+        let (outcome, received) = monitor_with(Behavior::FailsOnce(-32011), &[], |_, _| None).await;
+        assert!(received.is_empty());
+        assert_eq!(outcome.watched, None);
+        assert_reverted(&outcome);
+    }
+
+    #[tokio::test]
+    async fn reports_an_error_when_the_node_refuses_the_first_transaction() {
+        let (outcome, received) =
+            monitor_with(Behavior::Honest, &[Answer::Refuses], |_, _| None).await;
+        assert_eq!(received.len(), 1);
+        assert_eq!(outcome.watched, None);
+        assert_reverted(&outcome);
     }
 }
