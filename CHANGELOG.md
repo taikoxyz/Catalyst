@@ -13,6 +13,7 @@ All notable changes to Catalyst are documented here, organized by release versio
 - Keep watching an L1 transaction that was already sent when its replacement with higher fees cannot be signed or sent. The monitor stopped and reported `TransactionReverted`, even if the chain then mined the transaction (#11)
 - Report a reverted L1 transaction as reverted when an earlier fee version was mined. The monitor counted it as confirmed because it was in a block (#11)
 - Keep watching an L1 transaction when the L1 RPC gives no usable answer to `eth_sendRawTransaction`, because the RPC may have taken it (#11)
+- Keep watching an L1 transaction when the L1 RPC answers `eth_sendRawTransaction` with an error such as `request timed out` or `nonce too low`, because the chain may still mine it. If it was the only one sent, the monitor reports it as failed once the L1 RPC does not know it. Errors with a cause of their own, such as insufficient funds, are still reported at once (#11)
 
 ### Config Changes
 - Add optional `WEB3SIGNER_TLS_CA_FILE_PATH`, `WEB3SIGNER_TLS_CERT_FILE_PATH` and `WEB3SIGNER_TLS_KEY_FILE_PATH`, all three or none. With them (op-signer), `WEB3SIGNER_L1_URL` and `WEB3SIGNER_L2_URL` must be HTTPS and `health_status` must answer at startup. Without them (Web3Signer), the URLs stay HTTP or HTTPS and `eth_accounts` must list `PRECONFER_ADDRESS` at startup, as before (#11)

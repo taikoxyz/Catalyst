@@ -11,7 +11,6 @@ use alloy::{
         DynProvider, PendingTransactionBuilder, PendingTransactionError, Provider, WatchTxError,
     },
     rpc::types::TransactionRequest,
-    transports::TransportErrorKind,
 };
 use alloy_json_rpc::RpcError;
 use anyhow::Error;
@@ -53,6 +52,14 @@ pub struct TransactionMonitorConfig {
     delay_between_tx_attempts: Duration,
     execution_rpc_urls: Vec<String>,
     wallet: EthereumWallet,
+}
+
+struct SentTransaction {
+    hash: B256,
+    /// The main node answered with an error. The chain may still mine the transaction: the node
+    /// can time out while it adds the transaction to its pool, and it answers "nonce too low" to
+    /// a repeated request once the transaction is mined.
+    failed: bool,
 }
 
 pub struct TransactionMonitorThread {
@@ -289,6 +296,7 @@ impl TransactionMonitorThread {
         }
 
         let mut l1_block_at_send = 0;
+        let mut only_send_failed = false;
 
         self.metrics.inc_batch_proposed();
         // Sending attempts loop
@@ -312,21 +320,28 @@ impl TransactionMonitorThread {
                 }
             };
 
-            let tx_hash = if let Some(tx_hash) = self.send_transaction(tx_clone).await {
-                tx_hash
+            let sent = if let Some(sent) = self.send_transaction(tx_clone).await {
+                sent
             } else if self.sent_tx_hashes.is_empty() {
                 self.notify_result(false);
                 return;
             } else {
                 break;
             };
-
-            self.sent_tx_hashes.push(tx_hash);
+            let tx_hash = sent.hash;
 
             // Notify the first tx hash to the caller (fires once, on first send attempt)
             if let Some(notifier) = self.tx_hash_notifier.take() {
                 let _ = notifier.send(tx_hash);
             }
+
+            if sent.failed {
+                only_send_failed = self.sent_tx_hashes.is_empty();
+                // Not last, because the wait watches the last one and checks the others after it.
+                self.sent_tx_hashes.insert(0, tx_hash);
+                break;
+            }
+            self.sent_tx_hashes.push(tx_hash);
 
             info!(
                 "{} tx nonce: {}, attempt: {}, l1_block: {}, hash: {},  max_fee_per_gas: {}, max_priority_fee_per_gas: {}, max_fee_per_blob_gas: {:?}",
@@ -375,6 +390,15 @@ impl TransactionMonitorThread {
                     .await
                 {
                     result = Some(confirmed);
+                    break;
+                }
+                if only_send_failed
+                    && let Ok(None) = self.provider.get_transaction_by_hash(*tx_hash).await
+                {
+                    error!("Failed to send transaction {tx_hash}: the L1 RPC does not know it");
+                    self.send_error_signal(TransactionError::TransactionReverted)
+                        .await;
+                    result = Some(false);
                     break;
                 }
                 warn!("🟣 Transaction watcher timed out without a result. Waiting...");
@@ -449,29 +473,43 @@ impl TransactionMonitorThread {
     /// Signs once and sends the same bytes to every node. A remote signer may return a
     /// different valid signature, and so a different hash, each time it signs.
     ///
-    /// Returns `None` if signing failed or the main node refused the transaction. Without a
-    /// usable answer the node may have taken it, so it counts as sent.
-    async fn send_transaction(&self, tx: TransactionRequest) -> Option<B256> {
+    /// Returns `None` if there is nothing to watch: signing failed, or the error for the first
+    /// transaction has a [`TransactionError`] of its own.
+    async fn send_transaction(&self, tx: TransactionRequest) -> Option<SentTransaction> {
         let signed = match tx.build(&self.config.wallet).await {
             Ok(signed) => signed,
             Err(e) => {
-                self.handle_rpc_error(RpcError::local_usage(e)).await;
+                error!("Failed to sign transaction: {e}");
+                if self.sent_tx_hashes.is_empty() {
+                    self.send_error_signal(TransactionError::TransactionReverted)
+                        .await;
+                }
                 return None;
             }
         };
-        let tx_hash = *signed.tx_hash();
+        let hash = *signed.tx_hash();
         let signed = signed.encoded_2718();
         match self.provider.send_raw_transaction(&signed).await {
             Ok(_) => {}
-            Err(e @ RpcError::ErrorResp(_)) if !is_already_known(&e) => {
-                self.handle_rpc_error(e).await;
-                return None;
+            Err(RpcError::ErrorResp(e)) if !is_already_known(&e.message) => {
+                if self.sent_tx_hashes.is_empty()
+                    && let Some(error) = tools::convert_error_payload(&e.message)
+                {
+                    error!("Failed to send transaction: {}", error);
+                    self.send_error_signal(error).await;
+                    return None;
+                }
+                warn!("L1 RPC error for transaction {hash}, checking if it lands anyway: {e}");
+                return Some(SentTransaction { hash, failed: true });
             }
-            Err(e) => warn!("No usable answer for transaction {tx_hash}, watching it: {e}"),
+            Err(e) => warn!("No usable answer for transaction {hash}, watching it: {e}"),
         }
         self.propagate_transaction_to_other_backup_nodes(&signed)
             .await;
-        Some(tx_hash)
+        Some(SentTransaction {
+            hash,
+            failed: false,
+        })
     }
 
     /// Recreates each backup node every time to avoid connection issues
@@ -483,7 +521,7 @@ impl TransactionMonitorThread {
                 Ok(provider) => {
                     let tx = provider.send_raw_transaction(signed).await;
                     if let Err(e) = tx {
-                        if is_already_known(&e) {
+                        if is_already_known(&e.to_string()) {
                             debug!("Transaction already known to backup node {}", url);
                         } else {
                             warn!("Failed to send transaction to backup node {}: {}", url, e);
@@ -500,24 +538,6 @@ impl TransactionMonitorThread {
                 }
             }
         }
-    }
-
-    async fn handle_rpc_error(&self, e: RpcError<TransportErrorKind>) {
-        if !self.sent_tx_hashes.is_empty() {
-            warn!("Failed to replace transaction, waiting for the ones already sent: {e}");
-            return;
-        }
-        if let RpcError::ErrorResp(err) = &e
-            && let Some(error) = tools::convert_error_payload(&err.message)
-        {
-            error!("Failed to send transaction: {}", error);
-            self.send_error_signal(error).await;
-            return;
-        }
-
-        error!("Failed to send transaction: {}", e);
-        self.send_error_signal(TransactionError::TransactionReverted)
-            .await;
     }
 
     async fn send_error_signal(&self, error: TransactionError) {
@@ -621,9 +641,8 @@ impl TransactionMonitorThread {
     }
 }
 
-fn is_already_known(e: &RpcError<TransportErrorKind>) -> bool {
-    let e = e.to_string();
-    e.contains("AlreadyKnown") || e.to_lowercase().contains("already known")
+fn is_already_known(error: &str) -> bool {
+    error.contains("AlreadyKnown") || error.to_lowercase().contains("already known")
 }
 
 #[cfg(test)]
