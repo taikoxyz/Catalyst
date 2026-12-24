@@ -296,7 +296,6 @@ impl TransactionMonitorThread {
         }
 
         let mut l1_block_at_send = 0;
-        let mut only_send_failed = false;
 
         self.metrics.inc_batch_proposed();
         // Sending attempts loop
@@ -336,7 +335,6 @@ impl TransactionMonitorThread {
             }
 
             if sent.failed {
-                only_send_failed = self.sent_tx_hashes.is_empty();
                 // Not last, because the wait watches the last one and checks the others after it.
                 self.sent_tx_hashes.insert(0, tx_hash);
                 break;
@@ -390,15 +388,6 @@ impl TransactionMonitorThread {
                     .await
                 {
                     result = Some(confirmed);
-                    break;
-                }
-                if only_send_failed
-                    && let Ok(None) = self.provider.get_transaction_by_hash(*tx_hash).await
-                {
-                    error!("Failed to send transaction {tx_hash}: the L1 RPC does not know it");
-                    self.send_error_signal(TransactionError::TransactionReverted)
-                        .await;
-                    result = Some(false);
                     break;
                 }
                 warn!("🟣 Transaction watcher timed out without a result. Waiting...");
@@ -481,8 +470,7 @@ impl TransactionMonitorThread {
             Err(e) => {
                 error!("Failed to sign transaction: {e}");
                 if self.sent_tx_hashes.is_empty() {
-                    self.send_error_signal(TransactionError::TransactionReverted)
-                        .await;
+                    self.send_error_signal(TransactionError::BuildFailed).await;
                 }
                 return None;
             }
@@ -499,7 +487,7 @@ impl TransactionMonitorThread {
                     self.send_error_signal(error).await;
                     return None;
                 }
-                warn!("L1 RPC error for transaction {hash}, checking if it lands anyway: {e}");
+                warn!("L1 RPC error for transaction {hash}, waiting for a receipt: {e}");
                 return Some(SentTransaction { hash, failed: true });
             }
             Err(e) => warn!("No usable answer for transaction {hash}, watching it: {e}"),
