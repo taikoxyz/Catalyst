@@ -683,31 +683,31 @@ mod tests {
     #[derive(Clone, Copy, Debug)]
     enum Answer {
         Accepts,
-        Refuses(&'static str),
-        /// Accepts the transaction, but the response arrives truncated.
+        /// The response arrives truncated.
         LosesResponse,
-        /// Accepts the transaction, but answers with this error.
-        AcceptsWithError(i64, &'static str),
+        /// Whether the chain mines the transaction is up to the test.
+        Error(i64, &'static str),
     }
 
-    const TIMED_OUT: Answer = Answer::AcceptsWithError(-32002, "request timed out");
+    const TIMED_OUT: Answer = Answer::Error(-32002, "request timed out");
     /// What a node answers when alloy sends the request again after a WebSocket reconnect, while
-    /// the transaction is in the pool or after it was mined.
-    const ALREADY_KNOWN: Answer = Answer::AcceptsWithError(-32000, "already known");
-    const ALREADY_MINED: Answer = Answer::AcceptsWithError(-32000, NONCE_TOO_LOW);
-    const NONCE_TOO_LOW: &str = "nonce too low: next nonce 7, tx nonce 6";
+    /// the transaction is in the pool.
+    const ALREADY_KNOWN: Answer = Answer::Error(-32000, "already known");
+    /// The answer to the same repeated request once the transaction is mined, and also when
+    /// another transaction took the nonce.
+    const NONCE_TOO_LOW: Answer = Answer::Error(-32000, "nonce too low: next nonce 7, tx nonce 6");
 
     fn hash_of(raw: &Bytes) -> B256 {
         *TxEnvelope::decode_2718_exact(raw).unwrap().tx_hash()
     }
 
-    fn transaction(raw: &Bytes, mined: bool) -> Value {
+    fn mined_transaction(raw: &Bytes) -> Value {
         let tx = TxEnvelope::decode_2718_exact(raw).unwrap();
         let info = TransactionInfo {
             hash: Some(*tx.tx_hash()),
-            index: mined.then_some(0),
-            block_hash: mined.then_some(B256::repeat_byte(9)),
-            block_number: mined.then_some(7),
+            index: Some(0),
+            block_hash: Some(B256::repeat_byte(9)),
+            block_number: Some(7),
             base_fee: Some(1),
             ..Default::default()
         };
@@ -735,6 +735,8 @@ mod tests {
 
     /// An L1 node that answers the raw transactions it receives with `answers`, in order, and
     /// accepts any further ones. `mined` gets the received transactions and the index of one.
+    /// The node knows only mined transactions by hash, like a node behind a load balancer that
+    /// did not get the transaction itself.
     async fn start_node(
         node: usize,
         sent: Sent,
@@ -750,14 +752,10 @@ mod tests {
                 let body: Value = serde_json::from_slice(request.body().unwrap()).unwrap();
                 let param = body["params"][0].clone();
                 let mut sent = sent.lock().unwrap();
-                let answer_to = |index: usize| {
-                    let earlier = sent[..index].iter().filter(|(to, _)| *to == node).count();
-                    answers.get(earlier).copied().unwrap_or(Answer::Accepts)
-                };
-                let find = |param: Value| {
+                let mined_as = |param: Value| {
                     let hash: B256 = serde_json::from_value(param).unwrap();
                     let index = sent.iter().position(|(_, raw)| hash_of(raw) == hash)?;
-                    Some((&sent[index].1, mined(&sent, index), answer_to(index)))
+                    mined(&sent, index).map(|status| (&sent[index].1, status))
                 };
                 let mut answer = Answer::Accepts;
                 let result = match body["method"].as_str().unwrap() {
@@ -767,32 +765,28 @@ mod tests {
                     "eth_sendRawTransaction" => {
                         let raw: Bytes = serde_json::from_value(param).unwrap();
                         let hash = hash_of(&raw);
-                        answer = answer_to(sent.len());
+                        let received = sent.iter().filter(|(to, _)| *to == node).count();
+                        answer = answers.get(received).copied().unwrap_or(Answer::Accepts);
                         sent.push((node, raw));
                         json!(hash)
                     }
-                    "eth_getTransactionByHash" => match find(param) {
-                        None | Some((_, None, Answer::Refuses(_))) => Value::Null,
-                        Some((raw, mined, _)) => transaction(raw, mined.is_some()),
-                    },
-                    "eth_getTransactionReceipt" => match find(param) {
-                        Some((raw, Some(status), _)) => receipt(hash_of(raw), status),
-                        _ => Value::Null,
-                    },
+                    "eth_getTransactionByHash" => {
+                        mined_as(param).map_or(Value::Null, |(raw, _)| mined_transaction(raw))
+                    }
+                    "eth_getTransactionReceipt" => mined_as(param)
+                        .map_or(Value::Null, |(raw, status)| receipt(hash_of(raw), status)),
                     _ => Value::Null,
                 };
                 let respond = |member: &str, value: Value| {
                     serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": body["id"], member: value}))
                         .unwrap()
                 };
-                let error = |code: i64, message| {
-                    respond("error", json!({"code": code, "message": message}))
-                };
                 match answer {
                     Answer::Accepts => respond("result", result),
-                    Answer::Refuses(message) => error(-32000, message),
                     Answer::LosesResponse => respond("result", result)[..20].to_vec(),
-                    Answer::AcceptsWithError(code, message) => error(code, message),
+                    Answer::Error(code, message) => {
+                        respond("error", json!({"code": code, "message": message}))
+                    }
                 }
             })
             .create_async()
@@ -930,11 +924,7 @@ mod tests {
 
     #[tokio::test]
     async fn reports_the_receipt_of_the_first_transaction_when_the_node_refuses_the_third() {
-        const ANSWERS: &[Answer] = &[
-            Answer::Accepts,
-            Answer::Accepts,
-            Answer::Refuses(NONCE_TOO_LOW),
-        ];
+        const ANSWERS: &[Answer] = &[Answer::Accepts, Answer::Accepts, NONCE_TOO_LOW];
         for status in [true, false] {
             let (outcome, received) = monitor_with(Behavior::Honest, ANSWERS, move |signed, i| {
                 (signed == 3 && i == 0).then_some(status)
@@ -973,7 +963,7 @@ mod tests {
             &[Answer::LosesResponse],
             &[TIMED_OUT],
             &[ALREADY_KNOWN],
-            &[ALREADY_MINED],
+            &[NONCE_TOO_LOW],
             &[Answer::Accepts, Answer::LosesResponse],
             &[Answer::Accepts, TIMED_OUT],
             &[Answer::Accepts, ALREADY_KNOWN],
@@ -991,9 +981,10 @@ mod tests {
         }
     }
 
-    /// The monitor waits 1 s per round, so the first round ends before the chain mines.
+    /// The monitor waits 1 s per round, so the first round ends before the chain mines. Until then
+    /// the node does not know the transaction, which does not prove that it cannot land.
     #[tokio::test]
-    async fn confirms_a_timed_out_transaction_that_leaves_the_pool_late() {
+    async fn confirms_a_timed_out_transaction_that_the_node_does_not_know_after_the_first_wait() {
         let start = Instant::now();
         let (outcome, _) = monitor_with(Behavior::Honest, &[TIMED_OUT], move |_, _| {
             (start.elapsed() > Duration::from_millis(1600)).then_some(true)
@@ -1005,15 +996,20 @@ mod tests {
 
     #[tokio::test]
     async fn reports_an_error_when_another_transaction_took_the_nonce() {
-        const ANSWERS: &[Answer] = &[Answer::Refuses(NONCE_TOO_LOW)];
-        let (outcome, received) = monitor_with(Behavior::Honest, ANSWERS, |_, _| None).await;
+        let (outcome, received) =
+            monitor_with(Behavior::Honest, &[NONCE_TOO_LOW], |_, _| None).await;
         assert_eq!(received.len(), 1);
-        assert_reverted(&outcome);
+        assert!(!outcome.confirmed);
+        assert!(matches!(
+            outcome.error,
+            Some(TransactionError::NotConfirmed)
+        ));
     }
 
     #[tokio::test]
     async fn reports_insufficient_funds_for_the_first_transaction() {
-        const ANSWERS: &[Answer] = &[Answer::Refuses(
+        const ANSWERS: &[Answer] = &[Answer::Error(
+            -32000,
             "insufficient funds for gas * price + value",
         )];
         let (outcome, received) = monitor_with(Behavior::Honest, ANSWERS, |_, _| None).await;
@@ -1031,6 +1027,7 @@ mod tests {
         let (outcome, received) = monitor_with(Behavior::FailsOnce(-32011), &[], |_, _| None).await;
         assert!(received.is_empty());
         assert_eq!(outcome.watched, None);
-        assert_reverted(&outcome);
+        assert!(!outcome.confirmed);
+        assert!(matches!(outcome.error, Some(TransactionError::BuildFailed)));
     }
 }
