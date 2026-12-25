@@ -50,8 +50,8 @@ concurrency:
 
 env:
   REGISTRY_NAMESPACE: us-docker.pkg.dev/evmchain/images
-  WIF_PROVIDER: projects/790288402401/locations/global/workloadIdentityPools/terraform-pool/providers/github-provider
-  WIF_SERVICE_ACCOUNT: gar-github-action@evmchain.iam.gserviceaccount.com
+  WIF_PROVIDER: projects/790288402401/locations/global/workloadIdentityPools/github-catalyst-images/providers/github
+  WIF_SERVICE_ACCOUNT: catalyst-image-publisher@evmchain.iam.gserviceaccount.com
 
 jobs:
   validate:
